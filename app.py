@@ -1,9 +1,8 @@
-
 """
-Merged OMG application with MongoDB persistence.
+Merged OMG application with MySQL persistence.
 
 Business endpoint:
-    POST /api/v1/analyze
+      POST /api/v1/omg_validator
 
 Authorization endpoint:
     POST /api/v1/authorization
@@ -17,7 +16,7 @@ Validates:
     URLs
     Binary attachments
 
-MongoDB:
+MySQL:
     Saves completed analysis results against the logged-in account.
 
 This backend validates emails but NEVER sends emails.
@@ -27,14 +26,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
 from typing import Optional
-from fastapi import Depends, HTTPException, Query
-from bson import ObjectId
+from fastapi import Query
 import csv
 import io
 import re
 import json
 import logging
 import os
+from time import perf_counter
 
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -51,6 +50,7 @@ from fastapi import (
 
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 from pydantic import ValidationError
+from fastapi.exceptions import RequestValidationError
 
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUploadFile
@@ -61,7 +61,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 # ENVIRONMENT CONFIGURATION
 # ---------------------------------------------------------
 
-load_dotenv(Path(__file__).resolve().parent / ".env")
+load_dotenv(Path(__file__).resolve().parent / "n-omg.env")
 
 if (
     os.getenv("OMG_ENV", "").lower() in {"production", "prod"}
@@ -92,22 +92,25 @@ from URL.url_validator import validate_urls
 
 
 # ---------------------------------------------------------
-# MONGODB MODULES
+# MYSQL MODULES
 # ---------------------------------------------------------
 
-from database import (
-    users_collection,
-    sessions_collection,
-    analysis_collection,
-    connect_to_mongodb,
-    client,
-)
+from database import close_database, connect_to_mysql
 
-from db_repository import save_analysis, get_account_history
+
+from db_repository import (
+    get_account_history,
+    query_reference_ids,
+    query_analysis_records,
+    query_unique_analysis_users,
+    query_validation_insights,
+    save_analysis,
+)
 
 from auth import (
     router as auth_router,
     get_current_user,
+    SessionExpiredError,
 )
 
 
@@ -120,17 +123,75 @@ logging.basicConfig(level=settings.LOG_LEVEL)
 
 
 # ---------------------------------------------------------
+# EXTERNAL API RESPONSE CONTRACT (MERGED FROM api_contract.py)
+# ---------------------------------------------------------
+
+MESSAGES = {
+ "safe": "No significant security risks were detected by completed applicable checks.",
+ "warning": "The email contains potentially risky or unsolicited promotional content. Review the message carefully and acknowledge the warning before proceeding.",
+ "restricted": "High-risk content or a security-policy violation was detected. Sending is blocked.",
+}
+
+from score_policy import normalize_confidence_score
+from validation_checklist import build_checklist, summarize, failed_message
+
+
+def _section(raw, name):
+    key = name
+    if raw == "empty" or raw is None:
+        return {f"{key}_status": "empty", f"{key}_confidence_score": None,
+                f"{key}_message": f"No {name} provided for analysis."}
+    status = str(raw["status"]).lower()
+    if status not in MESSAGES:
+        raise ValueError("Invalid module status")
+    issues = raw.get("issues") or []
+    message = ("; ".join(str(i.get("reason") or i.get("message") or i.get("code")) for i in issues)
+               if issues else MESSAGES[status])
+    return {f"{key}_status": status,
+            f"{key}_confidence_score": normalize_confidence_score(raw.get("confidence_score"), status),
+            f"{key}_message": message}
+
+def format_response(raw, subject=None):
+    status = str(raw["status"]).lower()
+    if status not in MESSAGES: raise ValueError("Unexpected analysis status")
+    score = raw.get("confidence_score")
+    if score is None: raise ValueError("Missing overall score")
+    text = _section(raw.get("text"), "text")
+    url = _section(raw.get("url"), "url")
+    attachments = _section(raw.get("attachments"), "attachments")
+    # The module summary is informational; never override the engine verdict.
+    checklist = raw["check_list"]
+    reason = failed_message(checklist)
+    for section, name, group in ((text,"text","text_checks"),(url,"url","url_checks"),(attachments,"attachments","attachment_checks")):
+        detail = failed_message({group: checklist[group]})
+        if detail:
+            section[f"{name}_message"] += " " + detail + "."
+    return {
+        "authorization": {"api_status": "success", "status_code": 200,
+          "message": "Request processed successfully", "reason": None},
+        "transaction": {"audit_id": None,
+          "subject": subject, "status": status,
+          "confidence_score": normalize_confidence_score(score, status),
+          "message": MESSAGES[status] + (" " + reason + "." if reason else "")},
+        "summary": {"text": text, "url": url, "attachments": attachments,
+          "check_list": checklist,
+          "checklist_summary": summarize(checklist),
+          "popup": {"safe": "NONE", "warning": "SHOW", "restricted": "CLOSE"}[status]},
+    }
+
+
+# ---------------------------------------------------------
 # RESPONSE HANDLING
 # ---------------------------------------------------------
 
 def omit_empty_arrays(value: Any) -> Any:
-    """Keep Error arrays while omitting unnecessary empty lists."""
-
+    """Keep the error array while omitting unnecessary empty lists."""
+ 
     if isinstance(value, dict):
         return {
             key: omit_empty_arrays(item)
             for key, item in value.items()
-            if key == "Error"
+            if key in {"error", "records", "users", "trend", "modules", "reference_ids"}
             or not (isinstance(item, list) and not item)
         }
 
@@ -139,15 +200,58 @@ def omit_empty_arrays(value: Any) -> Any:
 
     return value
 
+# Fields whose values are free text, identifiers, or credentials rather than
+# fixed enum tokens. Their case must be preserved exactly as produced
+# (user names, email addresses, filenames, access tokens, human-readable
+# messages, etc.), so they are excluded from the enum lowercasing below.
+_CASE_PRESERVED_RESPONSE_KEYS = {
+    "access_token", "name", "email", "user_email", "filename", "message",
+    "reason", "reasons", "title", "notice", "detail", "result", "detected_type",
+    "warnings", "warning_challenge", "record_id", "request_id", "_id", "id",
+    "account_id", "reference_id", "reference_ids", "from", "to", "subject", "body",
+}
+ 
+# Enum-style response values (status, severity, codes, action tokens, ...)
+# are written internally as SCREAMING_SNAKE_CASE constants. This matches
+# only those fully upper-case tokens, so natural-language text is untouched.
+_ENUM_VALUE_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
+ 
+ 
+def lowercase_enum_values(value: Any, key: str | None = None) -> Any:
+    """Recursively lowercase SCREAMING_SNAKE_CASE enum values in a response.
+ 
+    Dict keys are matched against ``_CASE_PRESERVED_RESPONSE_KEYS`` so
+    identifiers, credentials, and free text keep their original casing.
+    """
+ 
+    if isinstance(value, dict):
+        return {
+            item_key: lowercase_enum_values(item, key=item_key)
+            for item_key, item in value.items()
+        }
+ 
+    if isinstance(value, list):
+        return [lowercase_enum_values(item, key=key) for item in value]
+ 
+    if (
+        isinstance(value, str)
+        and key not in _CASE_PRESERVED_RESPONSE_KEYS
+        and _ENUM_VALUE_PATTERN.fullmatch(value)
+    ):
+        return value.lower()
+ 
+    return value
 
 class CompactJSONResponse(JSONResponse):
 
     def render(self, content: Any) -> bytes:
-        return super().render(omit_empty_arrays(content))
+        content = omit_empty_arrays(content)
+        content = lowercase_enum_values(content)
+        return super().render(content)
 
 
 # ---------------------------------------------------------
-# APPLICATION LIFESPAN AND MONGODB
+# APPLICATION LIFESPAN AND MYSQL
 # ---------------------------------------------------------
 
 @asynccontextmanager
@@ -155,10 +259,10 @@ async def lifespan(app: FastAPI):
 
     settings.validate_production_configuration()
 
-    # Verify MongoDB connection when the application starts.
-    await run_in_threadpool(connect_to_mongodb)
+    # Verify MySQL connectivity and initialize the relational schema.
+    await run_in_threadpool(connect_to_mysql)
 
-    logger.info("OMG MongoDB connection initialized")
+    logger.info("OMG MySQL connection initialized")
 
     try:
 
@@ -182,10 +286,10 @@ async def lifespan(app: FastAPI):
 
     finally:
 
-        # Close the MongoDB client when the application stops.
-        await run_in_threadpool(client.close)
+        # Release the SQLAlchemy connection pool when the app stops.
+        await run_in_threadpool(close_database)
 
-        logger.info("OMG MongoDB connection closed")
+        logger.info("OMG MySQL connection closed")
 
 
 # ---------------------------------------------------------
@@ -209,9 +313,161 @@ app = FastAPI(
 
 app.add_middleware(RequestLoggingMiddleware)
 
+@app.exception_handler(SessionExpiredError)
+async def session_expired_handler(
+    request: Request, exc: SessionExpiredError
+) -> JSONResponse:
+    """Return a dedicated session_expired body for any missing/invalid/
+    expired/revoked bearer token (1-hour token lifetime, see security.py).
+    """
+ 
+    return CompactJSONResponse(
+        status_code=401,
+        content={
+          "reference_id": getattr(
+            request.state, "reference_id", None
+        ),
+        "status": "session_expired",
+        "message": exc.message,
+    },
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(
+    request: Request, exc: HTTPException
+) -> JSONResponse:
+    """Expose HTTP failures with the project-standard `result` key."""
+
+    result = exc.detail
+
+    headers = getattr(exc, "headers", None)
+
+    return CompactJSONResponse(
+        status_code=exc.status_code,
+        content={
+            "reference_id": getattr(
+                request.state, "reference_id", None
+            ),
+            "result": result,
+        },
+        headers=headers,
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """Normalize framework request-validation failures."""
+
+    return CompactJSONResponse(
+        status_code=422,
+        content={
+            "reference_id": getattr(
+            request.state, "reference_id", None
+        ),
+        "result": [
+                {
+                    "loc": list(error["loc"]),
+                    "msg": error["msg"],
+                }
+                for error in exc.errors()
+            ]
+        },
+    )
+
+@app.exception_handler(StarletteHTTPException)
+async def starlette_http_exception_handler(
+    request: Request, exc: StarletteHTTPException
+) -> JSONResponse:
+    """Normalize non-FastAPI Starlette HTTP errors."""
+
+    return CompactJSONResponse(
+        status_code=exc.status_code,
+        content={
+            "reference_id": getattr(
+                request.state, "reference_id", None
+            ),
+            "result": exc.detail,
+        },
+        headers=getattr(exc, "headers", None),
+    )
+
+
+@app.exception_handler(Exception)
+async def unexpected_exception_handler(
+    request: Request,
+    exc: Exception,
+) -> JSONResponse:
+
+    logger.error(
+        "Unexpected application error",
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+
+    return CompactJSONResponse(
+        status_code=500,
+        content={
+            "reference_id": getattr(
+                request.state, "reference_id", None
+            ),
+            "result": "Internal server error",
+        },
+    )
 # Register the consolidated Authorization router exactly once.
 # auth.py defines the complete /api/v1/authorization path.
 app.include_router(auth_router)
+
+
+def authenticated_user(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    """Authenticate independently of the client reference ID."""
+    request.state.account_id = str(current_user["account_id"])
+    request.state.reference_id = None
+    return current_user
+
+
+def validate_reference_id(
+    reference_id: Any,
+    request: Request
+) -> str | None:
+
+    if reference_id is None:
+        request.state.reference_id = None
+        return None
+
+    if isinstance(reference_id, bool) or not isinstance(
+        reference_id, (str, int)
+    ):
+        raise HTTPException(
+            422,
+            detail="reference_id must be a string or integer"
+        )
+
+    value = str(reference_id).strip()
+
+    if not value:
+        request.state.reference_id = None
+        return None
+
+    if len(value) > 128:
+        raise HTTPException(
+            422,
+            detail="reference_id cannot exceed 128 characters"
+        )
+
+    if any(not 32 <= ord(char) <= 126 for char in value):
+        raise HTTPException(
+            422,
+            detail="reference_id must contain printable ASCII characters"
+        )
+
+    request.state.reference_id = value
+    return value
+
 
 _PREFIX = settings.API_PREFIX
 
@@ -248,6 +504,7 @@ async def service_root():
 def health_check() -> dict:
 
     return {
+        "reference_id": None,
         "service": "OMG",
         "status": "running",
     }
@@ -302,6 +559,7 @@ def readiness_check():
     )
 
     data = {
+        "reference_id": None,
         "service": "OMG",
         "ready": ready,
         "checks": checks,
@@ -311,7 +569,7 @@ def readiness_check():
     }
 
     if not ready:
-        return JSONResponse(
+        return CompactJSONResponse(
             status_code=503,
             content=data,
         )
@@ -322,15 +580,15 @@ def readiness_check():
 @app.get(
     "/status",
     include_in_schema=False,
-    dependencies=[Depends(get_current_user)],
 )
 @app.get(
     f"{_PREFIX}/status",
     include_in_schema=False,
-    dependencies=[Depends(get_current_user)],
 )
-def service_status() -> dict:
-
+def service_status(
+    current_user: dict = Depends(authenticated_user),
+) -> dict:
+    
     checks = _readiness_checks()
 
     return {
@@ -342,7 +600,7 @@ def service_status() -> dict:
             "WARNING",
             "RESTRICTED",
         ],
-        "email_validation_endpoint": f"{_PREFIX}/analyze",
+        "email_validation_endpoint": f"{_PREFIX}/omg_validator",
         "content_rules": checks["content_rules"],
         "ml_classification": (
             "enabled"
@@ -364,11 +622,11 @@ def service_status() -> dict:
 # EMAIL REQUEST VALIDATION
 # ---------------------------------------------------------
 
-def _valid_email(data: dict[str, Any]) -> EmailRequest:
+def _valid_email(data: dict[str, Any], uploaded=False) -> EmailRequest:
 
     try:
 
-        return EmailRequest.model_validate(data)
+        return EmailRequest.model_validate(data, context={"uploaded": uploaded})
 
     except ValidationError as exc:
 
@@ -422,7 +680,7 @@ def _recipients_from_form(
 
 async def _multipart_payload(
     request: Request,
-) -> tuple[dict[str, Any], list[StarletteUploadFile]]:
+) -> tuple[dict[str, Any], list[StarletteUploadFile], str | None]:
 
     max_body_bytes = min(
         settings.MAX_REQUEST_BYTES,
@@ -509,9 +767,23 @@ async def _multipart_payload(
             detail="Malformed multipart body",
         ) from exc
 
+    try:
+        if len(form.getlist("reference_id")) > 1:
+            raise HTTPException(
+                422,
+                detail="Only one reference_id may be provided"
+            )
+        reference_id = validate_reference_id(
+            form.get("reference_id"), request,
+        )
+    except HTTPException:
+        await form.close()
+        raise
+
     uploaded = []
 
     allowed_fields = {
+        "reference_id",
         "channel",
         "subject",
         "body",
@@ -575,7 +847,7 @@ async def _multipart_payload(
 
     data = {
         "channel": form.get("channel", "email"),
-        "subject": form.get("subject"),
+        "subject": form.get("subject") or "",
         "body": form.get("body"),
         "html": form.get("html"),
         "recipients": _recipients_from_form(
@@ -584,7 +856,7 @@ async def _multipart_payload(
         "attachments": [],
     }
 
-    return data, uploaded
+    return data, uploaded, reference_id
 
 
 # ---------------------------------------------------------
@@ -597,13 +869,22 @@ def _one_issue(
     module: str,
 ) -> list[dict]:
 
-    if not findings:
+    actionable_findings = [
+        finding
+        for finding in findings
+        if finding.get("category") != "ML_CLASSIFICATION"
+    ]
+
+    if not actionable_findings:
         return []
+
+    findings = actionable_findings
 
     failures = [
         finding
         for finding in findings
-        if (
+        if finding.get("category") != "ML_CLASSIFICATION"
+        and (
             finding.get("category") == "INSPECTION_FAILURE"
             or str(finding.get("code", "")).endswith(
                 (
@@ -764,27 +1045,33 @@ def _overall_reason(
 
     elif content:
 
-        selected = _one_issue(
+        selected_issues = _one_issue(
             content,
             module="text",
-        )[0]
-
-        parts.append(
-            "Email content requires action: "
-            + selected["reason"].rstrip(". ")
         )
+
+        if selected_issues:
+            parts.append(
+                "Email content requires action: "
+                + selected_issues[0]["reason"].rstrip(". ")
+            )
+        else:
+            parts.append("Email content was flagged for review")
 
     if urls:
 
-        top = _one_issue(
+        selected_issues = _one_issue(
             urls,
             module="URL",
-        )[0]
-
-        parts.append(
-            "A URL in the message requires review: "
-            + top["reason"].rstrip(". ")
         )
+
+        if selected_issues:
+            parts.append(
+                "A URL in the message requires review: "
+                + selected_issues[0]["reason"].rstrip(". ")
+            )
+        else:
+            parts.append("URL inspection flagged the message for review")
 
     if files:
 
@@ -866,6 +1153,9 @@ def _format_public(
             module="text",
         ),
     }
+
+    if text_section["status"] == "EMPTY":
+        text_section = "empty"
 
     urls_section: dict | str = "empty"
 
@@ -1060,16 +1350,15 @@ def _format_public(
 
     public = {
         "status": status,
-        "can_send": result["can_send"],
         "confidence_score": result["confidence_score"],
-        "requires_acknowledgement": result[
-            "requires_acknowledgement"
-        ],
-        "confidence_source": result["confidence_source"],
         "text": text_section,
-        "URL": urls_section,
-        "attachments": attachments_section,
-        "Error": errors,
+        "url": urls_section,
+        "attachments": ("empty" if report is None else {
+            "status": vr["attachments"]["status"],
+            "confidence_score": vr["attachments"]["confidence_score"],
+            "issues": [issue for file in attachments_section for issue in file.get("issues", [])],
+        }),
+        "error": errors,
         "warnings": warnings,
         "popup": popup,
     }
@@ -1097,8 +1386,6 @@ def _attachment_failure(
 
     return {
         "status": "RESTRICTED",
-        "can_send": False,
-        "confidence_score": None,
         "findings": [
             {
                 "code": code,
@@ -1217,7 +1504,7 @@ async def _analyze(
     uploaded: list[StarletteUploadFile] | None = None,
 ) -> dict:
 
-    email = _valid_email(data)
+    email = _valid_email(data, uploaded=bool(uploaded))
 
     # ---------------- ATTACHMENTS ----------------
 
@@ -1225,7 +1512,6 @@ async def _analyze(
 
         report = {
             "status": "RESTRICTED",
-            "can_send": False,
             "confidence_score": None,
             "findings": [
                 {
@@ -1372,14 +1658,27 @@ async def _analyze(
         content,
         urls,
         report,
+        content_present=bool(email.subject.strip() or email.inspection_content),
     )
 
-    return _format_public(
-        decided,
-        content,
-        urls,
-        report,
-    )
+    logger.info("OMG ENGINE status=%s score=%s modules=%s findings=%s", decided["status"], decided["confidence_score"], decided["decision"]["module_scores"], [f.get("code") for f in decided["findings"]])
+    public = _format_public(decided, content, urls, report)
+    public["check_list"] = build_checklist(content, urls, report, bool(email.subject.strip() or email.inspection_content))
+    inspection_errors = [
+        {
+            "code": finding.get("code"),
+            "source": finding.get("source"),
+            "message": finding.get("message") or finding.get("reason"),
+        }
+        for finding in decided.get("findings", [])
+        if finding.get("category") == "INSPECTION_FAILURE"
+        or str(finding.get("code", "")).endswith(
+            ("_FAILED", "_UNAVAILABLE", "_ERROR", "_INCOMPLETE", "_FAILURE")
+        )
+    ]
+    if inspection_errors:
+        public["_error_details"] = inspection_errors
+    return public
 
 
 # ---------------------------------------------------------
@@ -1398,12 +1697,18 @@ _ANALYZE_REQUEST_BODY = {
 
                 "type": "object",
 
-                "required": [
-                    "subject",
-                    # "recipients",
-                ],
+                
 
                 "properties": {
+                    "reference_id": {
+                        "anyOf": [
+                            {"type": "string", "maxLength": 128},
+                            {"type": "integer"},
+                            {"type": "null"},
+                        ],
+                        "description": "Optional client-provided correlation reference ID",
+                        "example": "REF-10001",
+                    },
 
                     "subject": {
                         "type": "string",
@@ -1449,12 +1754,15 @@ _ANALYZE_REQUEST_BODY = {
 
                 "type": "object",
 
-                "required": [
-                    "subject",
-                    # "recipients",
-                ],
+                
 
                 "properties": {
+                    "reference_id": {
+                        "type": "string",
+                        "description": "Optional client-provided correlation reference ID; blank or omitted means null",
+                        "maxLength": 128,
+                        "example": "REF-10001",
+                    },
 
                     "subject": {
                         "type": "string"
@@ -1510,7 +1818,7 @@ _ANALYZE_REQUEST_BODY = {
 # ---------------------------------------------------------
 
 @app.post(
-    f"{_PREFIX}/analyze",
+    f"{_PREFIX}/omg_validator",
     tags=["Email Validation"],
     summary=(
         "Email Validation — subject, body, URLs "
@@ -1520,10 +1828,12 @@ _ANALYZE_REQUEST_BODY = {
         "requestBody": _ANALYZE_REQUEST_BODY
     },
 )
-async def analyze(
+async def omg_validator(
     request: Request,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(authenticated_user),
 ):
+
+    processing_started = perf_counter()
 
     content_type = (
         request.headers.get("content-type", "")
@@ -1535,119 +1845,161 @@ async def analyze(
     uploaded_files = []
     email_data = {}
 
-    # Get authenticated account information
-    account_id = str(current_user["id"])
+    # Scan ownership is scoped to the shared authenticated account.
+    account_id = str(current_user["account_id"])
+    reference_id = None
     user_email = current_user["email"]
 
-    # ---------------- JSON REQUEST ----------------
+    try:
+        # ---------------- JSON REQUEST ----------------
 
-    if content_type == "application/json":
+        if content_type == "application/json":
+
+            try:
+                payload = await request.json()
+
+            except (ValueError, UnicodeError):
+
+                raise HTTPException(
+                    400,
+                    detail="Invalid JSON payload",
+                )
+
+            if not isinstance(payload, dict):
+
+                raise HTTPException(
+                    422,
+                    detail="JSON root must be an object",
+                )
+
+            # Validate the reference ID before email analysis.
+            reference_id = validate_reference_id(
+                payload.pop("reference_id", None), request,
+            )
+
+            # Recipients are optional.
+            payload["recipients"] = payload.get("recipients") or []
+            email_data = {
+                "from": payload.get("from") or user_email,
+                "to": payload["recipients"],
+                "subject": payload.get("subject"),
+                "body": payload.get("body"),
+            }
+
+            final_result = await _analyze(payload)
+
+        # ---------------- MULTIPART REQUEST ----------------
+
+        elif content_type in {
+            "multipart/form-data",
+            "application/x-www-form-urlencoded",
+        }:
+
+            payload, uploaded_files, reference_id = await _multipart_payload(request)
+
+            email_data = {
+                "from": payload.get("from") or user_email,
+                "to": payload.get("recipients") or [],
+                "subject": payload.get("subject"),
+                "body": payload.get("body"),
+            }
+
+            final_result = await _analyze(
+                payload,
+                uploaded_files,
+            )
+
+        else:
+
+            raise HTTPException(
+                415,
+                detail=(
+                    "Use application/json or multipart/form-data"
+                ),
+            )
+
+        inspection_errors = final_result.get("_error_details")
+
+        # Build the public contract from the existing detector output.
+        final_result = format_response(
+            final_result,
+            subject=email_data.get("subject"),
+        )
+
+        final_result["transaction"]["reference_id"] = reference_id
+        final_status = str(final_result["transaction"]["status"]).upper()
+
+        # WARNING is no longer a pending user decision requiring a confirmation
+        # popup ("Send Anyway"/"Edit"). It is persisted immediately and returned
+        # directly, the same way SAFE and RESTRICTED results already are.
+        logger.info("OMG BEFORE MYSQL status=%s score=%s", final_status, final_result["transaction"]["confidence_score"])
+
+        # ---------------- REQUEST ID ----------------
+
+        request_id = request.headers.get("x-request-id")
+        processing_time_ms = (perf_counter() - processing_started) * 1000
+
+        # ---------------- SAVE RESULT IN MYSQL ----------------
 
         try:
-            payload = await request.json()
 
-        except (ValueError, UnicodeError):
-
-            raise HTTPException(
-                400,
-                detail="Invalid JSON payload",
+            save_result = await run_in_threadpool(
+                save_analysis,
+                account_id=account_id,
+                reference_id=reference_id,
+                analysis_result=final_result,
+                email_data=email_data,
+                request_id=request_id,
+                user_email=user_email,
+                uploaded_files=uploaded_files,
+                processing_time_ms=processing_time_ms,
+                exception_details=inspection_errors or [],
             )
 
-        if not isinstance(payload, dict):
-
-            raise HTTPException(
-                422,
-                detail="JSON root must be an object",
+            logger.info(
+                "MySQL save successful. Record ID: %s",
+                save_result.get("record_id"),
             )
 
-        # Recipients are optional.
-        payload["recipients"] = payload.get("recipients") or []
-        email_data = {
-            "from": payload.get("from"),
-            "to": payload["recipients"],
-            "subject": payload.get("subject"),
-            "body": payload.get("body"),
+        except Exception:
+
+            logger.exception(
+                "Failed to save email analysis in MySQL"
+            )
+
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Email validation completed, but "
+                    "saving the result failed."
+                ),
+            )
+
+        # ---------------- RETURN RESPONSE ----------------
+
+        logger.info("OMG AFTER MYSQL status=%s score=%s", final_result["transaction"]["status"], final_result["transaction"]["confidence_score"])
+        transaction = dict(final_result.get("transaction") or {})
+
+        audit_id = transaction.pop("audit_id", None)
+        if audit_id is None:
+            audit_id = save_result.get("audit_id")
+        transaction.pop("reference_id", None)
+        transaction.pop("account_id", None)
+
+        final_result["transaction"] = {
+            "audit_id": audit_id,
+            "reference_id": reference_id,
+            "account_id": account_id,
+            **transaction,
         }
 
-        final_result = await _analyze(payload)
+        final_result.pop("reference_id", None)
+        final_result.pop("account_id", None)
 
-    # ---------------- MULTIPART REQUEST ----------------
+        return final_result
+    finally:
+        await request.close()
 
-    elif content_type in {
-        "multipart/form-data",
-        "application/x-www-form-urlencoded",
-    }:
-
-        payload, uploaded_files = await _multipart_payload(
-            request
-        )
-
-        email_data = {
-            "from": payload.get("from"),
-            "to": payload.get("recipients") or [],
-            "subject": payload.get("subject"),
-            "body": payload.get("body"),
-        }
-
-        final_result = await _analyze(
-            payload,
-            uploaded_files,
-        )
-
-    else:
-
-        raise HTTPException(
-            415,
-            detail=(
-                "Use application/json or multipart/form-data"
-            ),
-        )
-
-    # ---------------- ADD ACCOUNT DETAILS ----------------
-
-    # Add authenticated account information to API response.
-    final_result["account_id"] = account_id
-    final_result["user_email"] = user_email
-
-    # ---------------- REQUEST ID ----------------
-
-    request_id = request.headers.get("x-request-id")
-
-    # ---------------- SAVE RESULT IN MONGODB ----------------
-
-    try:
-
-        save_result = await run_in_threadpool(
-            save_analysis,
-            account_id=account_id,
-            analysis_result=final_result,
-            email_data=email_data,
-            request_id=request_id,
-            user_email=user_email,
-        )
-
-        logger.info(
-            "MongoDB save successful. Record ID: %s",
-            save_result.get("record_id"),
-        )
-
-    except Exception:
-
-        logger.exception(
-            "Failed to save email analysis in MongoDB"
-        )
-
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "Email validation completed, but "
-                "saving the result failed."
-            ),
-        )
-
-    # ---------------- RETURN RESPONSE ----------------
-
-    return final_result
 
 def make_json_safe(value):
     if isinstance(value, dict):
@@ -1658,9 +2010,6 @@ def make_json_safe(value):
 
     if isinstance(value, list):
         return [make_json_safe(item) for item in value]
-
-    if isinstance(value, ObjectId):
-        return str(value)
 
     if isinstance(value, datetime):
         return value.isoformat()
@@ -1673,6 +2022,8 @@ def make_json_safe(value):
 # JSON VIEW ENDPOINT
 # =========================================================
 
+
+
 @app.get(f"{_PREFIX}/json_view", tags=["Validation History"])
 async def json_view(
     view: str = Query("records"),
@@ -1680,20 +2031,22 @@ async def json_view(
     status: Optional[str] = Query("ALL"),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
+    last_24_hours: bool = Query(False),
     sort_by: str = Query("created_at"),
     order: str = Query("desc"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     fields: Optional[str] = Query("all"),
+    module: Optional[str] = Query(None),
     record_id: Optional[str] = Query(None),
     export: Optional[str] = Query(None),
-    account_id: Optional[str] = Query(None)
+    account_id: Optional[str] = Query(None),
+    current_user: dict = Depends(authenticated_user),
 ):
-    collection = analysis_collection
-
     # -----------------------------------------
     # VIEW VALIDATION
     # -----------------------------------------
+    
     view = (view or "records").strip().lower()
 
     if view not in ["records", "users"]:
@@ -1702,16 +2055,37 @@ async def json_view(
             detail="View must be records or users"
         )
 
-    # -----------------------------------------
-    # PUBLIC DATABASE QUERY
-    # -----------------------------------------
-    # No authentication or account restriction.
-    # All records are included unless filtered.
+    module = (module or "").strip().lower() or None
+    if module and module not in {"content", "urls", "attachments"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Module must be content, urls or attachments",
+        )
+    if module and view != "records":
+        raise HTTPException(
+            status_code=400,
+            detail="Module filter is available only in records view",
+        )
 
-    query = {}
+    
+    # -----------------------------------------
+    # AUTHENTICATED ACCOUNT FILTER
+    # -----------------------------------------
 
-    if account_id and account_id.strip():
-        query["account_id"] = account_id.strip()
+    authenticated_account_id = str(current_user["account_id"])
+
+    if (
+        account_id
+        and account_id.strip()
+        != authenticated_account_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Access to other accounts' records is forbidden"
+        )
+
+    account_filter = authenticated_account_id
+
 
     # -----------------------------------------
     # RECORD ID FILTER
@@ -1723,19 +2097,20 @@ async def json_view(
                 detail="record_id filter is available only in records view"
             )
 
-        if not ObjectId.is_valid(record_id):
+        if not re.fullmatch(r"[0-9]{1,20}", record_id) or not 0 < int(record_id) <= 18446744073709551615:
             raise HTTPException(
                 status_code=400,
-                detail="Invalid MongoDB record ID"
+                detail="Invalid MySQL record ID"
             )
 
-        query["_id"] = ObjectId(record_id)
+        record_id = record_id.lower()
 
     # -----------------------------------------
     # STATUS FILTER
     # -----------------------------------------
     status = (status or "ALL").strip().upper()
 
+    status_filter = None
     if status != "ALL":
         if status not in ["SAFE", "WARNING", "RESTRICTED"]:
             raise HTTPException(
@@ -1743,81 +2118,54 @@ async def json_view(
                 detail="Status must be ALL, SAFE, WARNING or RESTRICTED"
             )
 
-        query["status"] = status
+        status_filter = status
 
     # -----------------------------------------
     # DATE FILTER - DD-MM-YYYY
     # -----------------------------------------
+    start_at = None
+    end_before = None
     if start_date or end_date:
-        date_filter = {}
 
         try:
             if start_date:
-                start = datetime.strptime(
+                start_at = datetime.strptime(
                     start_date, "%d-%m-%Y"
                 ).replace(tzinfo=timezone.utc)
-
-                date_filter["$gte"] = start
+                start_at = start_at.replace(tzinfo=None)
 
             if end_date:
-                end = datetime.strptime(
+                end_before = datetime.strptime(
                     end_date, "%d-%m-%Y"
                 ).replace(tzinfo=timezone.utc)
-
-                date_filter["$lt"] = end + timedelta(days=1)
+                end_before = (end_before + timedelta(days=1)).replace(tzinfo=None)
 
             if (
                 start_date
                 and end_date
-                and date_filter["$gte"] >= date_filter["$lt"]
+                and start_at >= end_before
             ):
                 raise HTTPException(
                     status_code=400,
                     detail="End date must not be before start date"
                 )
 
-            query["created_at"] = date_filter
-
         except ValueError:
             raise HTTPException(
                 status_code=400,
                 detail="Use date format DD-MM-YYYY"
             )
-
+    # A precise rolling 24-hour window is used only when explicitly requested
+    # by the Database Records view. Dashboard queries continue using their own
+    # date ranges and are unaffected.
+    if last_24_hours and view == "records":
+        window_end = datetime.now(timezone.utc).replace(tzinfo=None)
+        end_before = window_end
+        start_at = window_end - timedelta(hours=24)
     # -----------------------------------------
     # SEARCH FILTER
     # -----------------------------------------
-    if search and search.strip():
-        search_pattern = re.escape(search.strip())
-
-        search_conditions = [
-            {
-                "user_email": {
-                    "$regex": search_pattern,
-                    "$options": "i"
-                }
-            },
-            {
-                "email.subject": {
-                    "$regex": search_pattern,
-                    "$options": "i"
-                }
-            },
-            {
-                "status": {
-                    "$regex": search_pattern,
-                    "$options": "i"
-                }
-            }
-        ]
-
-        if view == "users":
-            query["user_email"] = {
-                "$regex": search_pattern,
-                "$options": "i"
-            }
-        else:
-            query["$or"] = search_conditions
+    search_filter = search.strip() if search and search.strip() else None
 
     # -----------------------------------------
     # EXPORT VALIDATION
@@ -1842,22 +2190,24 @@ async def json_view(
     # -----------------------------------------
     allowed_fields = {
         "record_id",
+        "reference_id",
         "account_id",
         "user_email",
-        "request_id",
-        "email.from",
-        "email.to",
-        "email.subject",
-        "email.body",
+        "subject",
+        "body_content",
+        "audit_id",
         "status",
         "confidence_score",
-        "can_send",
-        "requires_acknowledgement",
-        "score_contributions",
+        "message",
         "text",
         "url",
         "attachments",
         "errors",
+        "popup",
+        "text_result",
+        "url_result",
+        "attachment_result",
+        "error_details",
         "created_at"
     }
 
@@ -1902,7 +2252,7 @@ async def json_view(
         "created_at",
         "status",
         "confidence_score",
-        "email.subject",
+        "audit_id",
         "user_email"
     ]
 
@@ -1920,61 +2270,23 @@ async def json_view(
             detail="Order must be asc or desc"
         )
 
-    sort_direction = 1 if order == "asc" else -1
+    descending = order == "desc"
 
     # =====================================================
     # UNIQUE USERS VIEW
     # =====================================================
     if view == "users":
 
-        def fetch_unique_users():
-            pipeline = [
-                {"$match": query},
-                {
-                    "$group": {
-                        "_id": "$user_email"
-                    }
-                },
-                {
-                    "$match": {
-                        "_id": {
-                            "$type": "string",
-                            "$ne": ""
-                        }
-                    }
-                },
-                {
-                    "$sort": {
-                        "_id": sort_direction
-                    }
-                }
-            ]
-
-            total_users = len(
-                list(collection.aggregate(pipeline + [
-                    {"$count": "total"}
-                ]))
-            )
-
-            users = list(
-                collection.aggregate(
-                    pipeline + [
-                        {"$skip": (page - 1) * page_size},
-                        {"$limit": page_size},
-                        {
-                            "$project": {
-                                "_id": 0,
-                                "user_email": "$_id"
-                            }
-                        }
-                    ]
-                )
-            )
-
-            return total_users, users
-
         total_users, users = await run_in_threadpool(
-            fetch_unique_users
+            query_unique_analysis_users,
+            account_id=account_filter,
+            status=status_filter,
+            start_at=start_at,
+            end_before=end_before,
+            search=search_filter,
+            ascending=not descending,
+            offset=(page - 1) * page_size,
+            limit=page_size,
         )
 
         total_pages = (
@@ -1997,28 +2309,21 @@ async def json_view(
     # =====================================================
 
     # -----------------------------------------
-    # MONGODB QUERY
+    # MYSQL QUERY
     # -----------------------------------------
-    def fetch_records():
-        total = collection.count_documents(query)
-
-        cursor = collection.find(query).sort(
-            sort_by, sort_direction
-        )
-
-        # CSV exports all matching records.
-        if export != "csv":
-            if record_id:
-                cursor = cursor.limit(1)
-            else:
-                cursor = cursor.skip(
-                    (page - 1) * page_size
-                ).limit(page_size)
-
-        return total, list(cursor)
-
     total_records, records = await run_in_threadpool(
-        fetch_records
+        query_analysis_records,
+        account_id=account_filter,
+        status=status_filter,
+        start_at=start_at,
+        end_before=end_before,
+        search=search_filter,
+        record_id=record_id,
+        module=module,
+        sort_by=sort_by,
+        descending=descending,
+        offset=0 if export == "csv" else (page - 1) * page_size,
+        limit=None if export == "csv" else (1 if record_id else page_size),
     )
 
     # -----------------------------------------
@@ -2028,6 +2333,8 @@ async def json_view(
 
     for record in records:
         record["record_id"] = str(record.pop("_id"))
+        checklist = record.pop("check_list", None)
+        record["check_list"] = checklist
         formatted_records.append(make_json_safe(record))
 
     # -----------------------------------------
@@ -2062,7 +2369,7 @@ async def json_view(
         for field in selected_fields:
             value = get_nested_value(record, field)
 
-            if value is not None:
+            if value is not None or field == "reference_id":
                 set_nested_value(selected, field, value)
 
         return selected
@@ -2104,11 +2411,11 @@ async def json_view(
 
             for record in flattened_records:
                 for field in record:
-                    if field not in csv_fields:
+                    if field != "user_email" and field not in csv_fields:
                         csv_fields.append(field)
 
         else:
-            csv_fields = selected_fields
+            csv_fields = [field for field in selected_fields if field != "user_email"]
 
             flattened_records = []
 
@@ -2187,3 +2494,83 @@ async def json_view(
         "total_pages": total_pages,
         "records": formatted_records
     }
+
+
+@app.get(f"{_PREFIX}/reference_ids", tags=["Validation History"])
+async def reference_ids(current_user: dict = Depends(authenticated_user)):
+    values = await run_in_threadpool(query_reference_ids, str(current_user["account_id"]))
+    return {"success": True, "reference_ids": values}
+
+
+@app.get(f"{_PREFIX}/insights_summary", tags=["Validation History"])
+async def insights_summary(
+    start_date: str = Query(...),
+    end_date: str = Query(...),
+    include_malware: bool = Query(True),
+    current_user: dict = Depends(authenticated_user),
+):
+    try:
+        start_at = datetime.strptime(start_date, "%d-%m-%Y").replace(tzinfo=timezone.utc).replace(tzinfo=None)
+        end_before = datetime.strptime(end_date, "%d-%m-%Y").replace(tzinfo=timezone.utc)
+        end_before = (end_before + timedelta(days=1)).replace(tzinfo=None)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Use date format DD-MM-YYYY",
+        )
+
+    if start_at >= end_before:
+        raise HTTPException(
+            status_code=400,
+            detail="End date must not be before start date",
+        )
+
+    summary = await run_in_threadpool(
+        query_validation_insights,
+        account_id=str(current_user["account_id"]),
+        start_at=start_at,
+        end_before=end_before,
+        include_malware=include_malware,
+    )
+    return {"success": True, **summary}
+
+
+# ---------------------------------------------------------
+# SPA CLIENT-SIDE ROUTING FALLBACK
+# ---------------------------------------------------------
+
+# The frontend is a single-page app that updates the browser URL (e.g.
+# /dashboard, /compose, /history, /profile, /users, /login, /register) with
+# the History API instead of doing full page loads. Without this route, a
+# direct visit, refresh, or shared link to one of those paths returns a 404
+# because no backend endpoint is otherwise registered for it. This route must
+# stay last so every API/operational path above still matches first.
+_SPA_RESERVED_PREFIXES = (
+    _PREFIX,
+    "/docs",
+    "/redoc",
+    "/openapi.json",
+    "/health",
+    "/ready",
+    "/status",
+    "/portal",
+)
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def spa_fallback(full_path: str):
+
+    normalized = f"/{full_path}"
+
+    if normalized == "/" or normalized.startswith(_SPA_RESERVED_PREFIXES):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    portal_file = FRONTEND_DIR / "index.html"
+
+    if not portal_file.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Portal frontend/index.html not found."
+        )
+
+    return FileResponse(portal_file)

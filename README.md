@@ -5,7 +5,7 @@
 **Enterprise Email Security & Validation Backend**
 
 [![Python](https://img.shields.io/badge/Python-FastAPI-0b7285?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Database](https://img.shields.io/badge/Database-MongoDB-2f9e44?style=for-the-badge&logo=mongodb&logoColor=white)](https://www.mongodb.com/)
+[![Database](https://img.shields.io/badge/Database-MySQL-0b7285?style=for-the-badge&logo=mysql&logoColor=white)](https://www.mysql.com/)
 [![API](https://img.shields.io/badge/API-v3.3.0-364fc7?style=for-the-badge)](#)
 
 *Inspect. Evaluate. Decide. Protect.*
@@ -18,14 +18,14 @@
 >
 > | **Backend** | **Primary API** | **Database** | **Purpose** |
 > |:--|:--|:--|:--|
-> | FastAPI / Python | `POST /api/v1/analyze` | MongoDB | Validate outbound email content, URLs and optional attachments |
+> | FastAPI / Python | `POST /api/v1/analyze` | MySQL | Validate outbound email content, URLs and optional attachments |
 
 
 
 **Backend:** FastAPI / Python  
 **Application version in source:** `3.3.0`  
 **Primary API:** `POST /api/v1/analyze`  
-**Database:** MongoDB  
+**Database:** MySQL
 **Purpose:** Inspect outbound email content, URLs and optional attachments, then return a policy verdict (`SAFE`, `WARNING` or `RESTRICTED`).
 
 > **⚠️ Important — email delivery is outside OMG's scope**  
@@ -49,7 +49,7 @@
 | [7. Main API](#-7-main-email-validation-api) | Request formats and API examples |
 | [8. Validators](#-8-how-the-three-validators-work) | Content, URL and attachment inspection |
 | [9. Scoring policy](#-9-scoring-and-final-verdict-policy) | Weights, thresholds and verdict precedence |
-| [10. MongoDB](#-10-mongodb-data-storage) | Collections and persistence |
+| [10. MySQL](#-10-mysql-data-storage) | Tables and persistence |
 | [11. Operations](#-11-operational-endpoints) | Health, readiness and status endpoints |
 | [12. Frontend](#-12-frontend--demo-portal) | Portal responsibilities |
 | [13. Deployment](#-13-deployment-checklist) | Production-readiness checklist |
@@ -74,7 +74,7 @@ OMG provides a single validation workflow for an email:
 5. Converts the reports from the three inspection modules into common findings and module scores.
 6. Applies the central decision policy in `decision_making.py` and `score_policy.py`.
 7. Returns a consolidated result, including the verdict, scores, reasons, and whether sending is allowed or acknowledgement is required.
-8. Saves the result against the authenticated user's account in MongoDB.
+8. Saves the result against the authenticated user's account in MySQL.
 
 The three independent inspection areas are:
 
@@ -115,7 +115,7 @@ Decision engine (decision_making.py)
         v
 Consolidated API response
         |
-        +--> MongoDB persistence (database.py / db_repository.py)
+        +--> MySQL persistence (database.py / db_repository.py)
         |
         v
 Frontend displays SAFE / WARNING / RESTRICTED
@@ -128,7 +128,7 @@ Frontend displays SAFE / WARNING / RESTRICTED
 | `app.py` | FastAPI application, lifespan checks, health/readiness routes, `/api/v1/analyze`, response assembly and history JSON view |
 | `auth.py` | Register, login, profile and logout actions; Bearer-token user dependency |
 | `security.py` | Password hashing, JWT creation/decoding and session identifier hashing |
-| `database.py` | MongoDB client, database collections and indexes |
+| `database.py` | MySQL engine, relational models and schema initialization |
 | `db_repository.py` | Persist analysis results and retrieve account-specific history |
 | `decision_making.py` | Authoritative combined verdict and investigation precedence |
 | `score_policy.py` | Weights, score thresholds, severity risk points and score projection settings |
@@ -156,7 +156,7 @@ Frontend displays SAFE / WARNING / RESTRICTED
 - **Pillow** — image decoding and image safety checks.
 - **pytesseract** — Python integration with the Tesseract OCR executable.
 - **defusedxml** — safer XML parsing for office document inspection.
-- **PyMongo** — MongoDB persistence.
+- **SQLAlchemy / PyMySQL** — MySQL persistence.
 - **PyJWT** — signed access tokens.
 - **pwdlib[bcrypt]** — password hashing.
 - **scikit-learn, NumPy and joblib** — ML model support.
@@ -175,7 +175,7 @@ The exact dependency ranges are maintained in `requirements.txt`. Install from t
 Install or arrange the following before starting the backend:
 
 1. Python compatible with the installed dependencies.
-2. MongoDB database and a valid connection URI.
+2. MySQL server reachable at the configured host and port. The configured user must be allowed to create the database and tables on first startup.
 3. Tesseract OCR executable if OCR is to be used. Installing `pytesseract` alone does not install Tesseract itself.
 4. ClamAV daemon (`clamd`) if mandatory antivirus scanning is enabled.
 5. The project's model and rule files if ML/production settings require them.
@@ -241,8 +241,11 @@ The application reads configuration from `.env` and/or process environment varia
 
 | Variable | Purpose |
 |---|---|
-| `MONGODB_URI` | MongoDB connection URI. Required by `database.py`. |
-| `MONGODB_DB` | Database name. Source default: `OMG_Database`. |
+| `MYSQL_HOST` | MySQL hostname. Default: `localhost`. |
+| `MYSQL_PORT` | MySQL port. Default: `3306`. |
+| `MYSQL_USER` | MySQL username. Default: `root`. |
+| `MYSQL_PASSWORD` | MySQL password. Required by `database.py`; keep it in an ignored local env file or deployment secrets. |
+| `MYSQL_DATABASE` | Database name. Default: `OMG_Database`; created on startup when absent. |
 | `OMG_API_PREFIX` | API prefix. Source default: `/api/v1`. |
 | `OMG_ENV` | Environment selector; `production`/`prod` activates production behaviour. |
 | `OMG_ENVIRONMENT` | Environment selector used by `Content/config.py`; defaults from `OMG_ENV` or `development`. |
@@ -323,8 +326,11 @@ Do not expose this key in frontend JavaScript. The warning token is bound to the
 Use this as a starting template only. Replace placeholders with your own values and tune optional settings for the target environment.
 
 ```dotenv
-MONGODB_URI=mongodb+srv://<username>:<password>@<cluster>/<database>
-MONGODB_DB=OMG_Database
+MYSQL_HOST=localhost
+MYSQL_PORT=3306
+MYSQL_USER=root
+MYSQL_PASSWORD=<your-mysql-password>
+MYSQL_DATABASE=OMG_Database
 
 OMG_API_PREFIX=/api/v1
 OMG_ENV=development
@@ -388,9 +394,9 @@ After login, the client uses the returned access token in the HTTP header:
 Authorization: Bearer <access_token>
 ```
 
-The `get_current_user` dependency validates the JWT, checks the active MongoDB session and confirms that the user account is active. The analysis endpoint requires this authenticated user dependency.
+The `get_current_user` dependency validates the JWT, checks the active MySQL session and confirms that the user account is active. The analysis endpoint requires this authenticated user dependency.
 
-Password values must never be stored or logged in plaintext. The current security module uses `pwdlib`'s recommended password hashing interface. Session identifiers are hashed before being stored in MongoDB.
+Password values must never be stored or logged in plaintext. The current security module uses `pwdlib`'s recommended password hashing interface. Session identifiers are hashed before being stored in MySQL.
 
 
 ---
@@ -407,7 +413,7 @@ Supported request content types:
 - `multipart/form-data`
 - `application/x-www-form-urlencoded` is also accepted by the current handler.
 
-The endpoint processes the email, adds the authenticated account details, saves the result in MongoDB and returns the consolidated result. If validation succeeds but MongoDB persistence fails, the handler returns HTTP `503` rather than reporting a successful saved analysis.
+The endpoint processes the email, adds the authenticated account details, saves the result in MySQL and returns the consolidated result. If validation succeeds but MySQL persistence fails, the handler returns HTTP `503` rather than reporting a successful saved analysis.
 
 ### JSON request example
 
@@ -642,23 +648,25 @@ The attachment warning challenge is a separate acknowledgement mechanism bound t
 
 ---
 
-## 🗄️ 10. MongoDB data storage
+## 🗄️ 10. MySQL data storage
 
-`database.py` reads:
+`database.py` reads these variables from `n-omg.env` or the process environment:
 
-- `MONGODB_URI`
-- `MONGODB_DB` (default `OMG_Database`)
+- `MYSQL_HOST` (default `localhost`)
+- `MYSQL_PORT` (default `3306`)
+- `MYSQL_USER` (default `root`)
+- `MYSQL_PASSWORD` (required)
+- `MYSQL_DATABASE` (default `OMG_Database`)
 
-At startup it connects to MongoDB and runs a ping. It creates/maintains indexes for:
+At startup it verifies the MySQL connection, creates the database if needed, and creates the tables and indexes:
 
-- Unique user email.
-- Unique hashed JWT session token identifier.
-- Session expiry TTL.
-- Account-specific analysis history sorted by creation time.
+- `users`: unique email and hashed password.
+- `auth_sessions`: unique hashed JWT session token, revocation state and expiry.
+- `email_analysis`: JSON email/module data, verdict fields and account history.
 
-The collections used are:
+Expired sessions are rejected during authentication; MySQL does not automatically delete them. The tables used are:
 
-| Collection | Purpose |
+| Table | Purpose |
 |---|---|
 | `users` | User accounts |
 | `auth_sessions` | Active/revoked access-token sessions and expiry |
@@ -691,7 +699,7 @@ The following routes are present in `app.py`:
 
 The prefix is configurable using `OMG_API_PREFIX`; the table shows the default `/api/v1`.
 
-`/health` only reports that the application process is running. `/ready` checks the presence of required rules/model artifacts according to configuration and explicitly notes that antivirus/OCR readiness needs separate runtime checks. A successful health response does not prove that MongoDB, ClamAV or OCR are all operational.
+`/health` only reports that the application process is running. `/ready` checks the presence of required rules/model artifacts according to configuration and explicitly notes that antivirus/OCR readiness needs separate runtime checks. A successful health response does not prove that MySQL, ClamAV or OCR are all operational.
 
 
 ---
@@ -710,7 +718,7 @@ The repository includes `frontend/index.html`, served by FastAPI at `/` and `/po
 -  Use a clean source checkout; do not deploy a developer's `.venv` directory.
 -  Remove `.env`, credentials, tokens and other secrets from the deployment artifact and repository history.
 -  Confirm that `requirements.txt` installs successfully in the target runtime.
--  Configure `MONGODB_URI` and `MONGODB_DB` in the deployment environment.
+-  Configure `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` and `MYSQL_DATABASE` in the deployment environment.
 -  Set a unique, strong `OMG_JWT_SECRET` (at least 32 characters).
 -  Set a separate strong `OMG_WARNING_SIGNING_KEY` (at least 32 bytes).
 -  Set `OMG_ENV=production` and `OMG_ENVIRONMENT=production`.
@@ -722,11 +730,11 @@ The repository includes `frontend/index.html`, served by FastAPI at `/` and `/po
 -  Set production OCR and visual-media policy deliberately; the source attachment gate has additional production requirements.
 -  Verify file-size, request-size, archive and page limits against the host's memory/storage capacity.
 -  Use HTTPS and restrict CORS/origin access at the application or gateway layer.
--  Ensure frontend code does not contain MongoDB credentials, JWT signing secrets, warning signing keys or other server secrets.
+-  Ensure frontend code does not contain MySQL credentials, JWT signing secrets, warning signing keys or other server secrets.
 -  Test register/login/logout, invalid/expired tokens, JSON requests, multipart requests and each verdict.
 -  Test database persistence and account-isolated history.
 -  Test scanner-unavailable behaviour; mandatory scanner failure must not be reported as a clean scan.
--  Monitor logs, API latency, exceptions, MongoDB connectivity, disk usage and scanner health.
+-  Monitor logs, API latency, exceptions, MySQL connectivity, disk usage and scanner health.
 
 ### Uvicorn deployment command
 
@@ -746,7 +754,7 @@ Do not use `--reload` in production.
 
 ### External services
 
-The application requires MongoDB. ClamAV and Tesseract are external runtime components, not Python packages installed by `pip install -r requirements.txt`. Ensure the deployed application can reach them and that their executables/daemons/data are installed in the runtime image or on a private service.
+The application requires MySQL. ClamAV and Tesseract are external runtime components, not Python packages installed by `pip install -r requirements.txt`. Ensure the deployed application can reach them and that their executables/daemons/data are installed in the runtime image or on a private service.
 
 
 ---
@@ -755,9 +763,9 @@ The application requires MongoDB. ClamAV and Tesseract are external runtime comp
 
 | Symptom | Checks |
 |---|---|
-| MongoDB connection error at startup | Verify `MONGODB_URI`, network allowlist, credentials, DNS and database service availability. `database.py` pings MongoDB during import/startup. |
+| MySQL connection error at startup | Verify `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, MySQL availability, and database-creation permissions. |
 | `OMG_JWT_SECRET` startup error | Set a secret of at least 32 characters and restart the application. |
-| HTTP 401 on protected routes | Send `Authorization: Bearer <access_token>`; verify token expiry, JWT secret consistency, active MongoDB session and logout/revocation state. |
+| HTTP 401 on protected routes | Send `Authorization: Bearer <access_token>`; verify token expiry, JWT secret consistency, active MySQL session and logout/revocation state. |
 | HTTP 422 request validation error | Check required subject/body-or-html fields, allowed JSON keys, recipient format and multipart field names. |
 | HTTP 400 malformed multipart | Let the client/browser create the multipart boundary; do not manually set a conflicting `Content-Type` boundary. |
 | HTTP 413 / request too large | Check `OMG_MAX_REQUEST_BYTES`, per-file size, total attachment size and reverse-proxy upload limits. |
@@ -765,7 +773,7 @@ The application requires MongoDB. ClamAV and Tesseract are external runtime comp
 | OCR unavailable | Install the native Tesseract executable and language data; configure `OMG_TESSERACT_CMD` if it is not on PATH. |
 | Required ML artifact missing | Verify `OMG_MODEL_PATH` and `OMG_RULES_PATH` relative to the project root and ensure the files are included in the deployment artifact. |
 | Application starts locally but fails in production | Review production-only checks: required ML, model/rules files, mandatory ClamAV and attachment content/OCR policy. |
-| Validation succeeds but API returns 503 | The current analyze handler saves the result before returning; inspect MongoDB connectivity, indexes and logs for persistence failure. |
+| Validation succeeds but API returns 503 | The current analyze handler saves the result before returning; inspect MySQL connectivity, tables and logs for persistence failure. |
 | SAFE attachment result includes malware-scan-disabled warning | ClamAV is not required/enabled in that environment. Do not interpret that result as proof of malware absence. |
 
 
@@ -775,7 +783,7 @@ The application requires MongoDB. ClamAV and Tesseract are external runtime comp
 
 1. **No email delivery:** OMG validates and returns a decision. The mail system must enforce the decision before sending.
 2. **Authentication:** Protect analysis and account/history routes with authenticated user identity. Never trust an account ID supplied by an untrusted browser request.
-3. **Secrets:** Never commit `.env`, JWT secrets, MongoDB credentials or HMAC signing keys. Rotate any secret that has been shared or committed.
+3. **Secrets:** Never commit `.env`, JWT secrets, MySQL credentials or HMAC signing keys. Rotate any secret that has been shared or committed.
 4. **Uploads:** Keep uploaded data in memory or controlled temporary storage, apply size/type limits, do not execute uploaded files and clean up temporary files.
 5. **Antivirus:** A Python socket client is not an antivirus engine. A functioning ClamAV daemon and updated definitions are required for actual malware scanning.
 6. **OCR:** OCR detects text; it does not fully classify image meaning or every form of visual abuse.
@@ -839,7 +847,7 @@ python -m venv .venv
 python -m pip install --upgrade pip
 pip install -r requirements.txt
 
-# 3. Configure .env (MongoDB URI and JWT secret are required)
+# 3. Configure n-omg.env (MySQL credentials and JWT secret are required)
 
 # 4. Start the API locally
 uvicorn app:app --host 127.0.0.1 --port 8000 --reload

@@ -64,13 +64,13 @@ class RequestLoggingMiddleware:
                 if declared_size > settings.MAX_REQUEST_BYTES:
                     response = JSONResponse(
                         status_code=413,
-                        content={"detail": "Request body exceeds the configured size limit."},
+                        content={"result": "Request body exceeds the configured size limit."},
                     )
                     await response(scope, receive, send_with_headers)
                     self._log(request_id, scope, response_status, started)
                     return
             except ValueError:
-                response = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+                response = JSONResponse(status_code=400, content={"result": "Invalid Content-Length header."})
                 await response(scope, receive, send_with_headers)
                 self._log(request_id, scope, response_status, started)
                 return
@@ -90,7 +90,7 @@ class RequestLoggingMiddleware:
             if not response_started:
                 response = JSONResponse(
                     status_code=413,
-                    content={"detail": "Request body exceeds the configured size limit."},
+                    content={"result": "Request body exceeds the configured size limit."},
                 )
                 await response(scope, receive, send_with_headers)
             else:

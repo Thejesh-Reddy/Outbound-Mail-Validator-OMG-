@@ -1,6 +1,7 @@
 """Independent email text + HTML + optional source ML validation."""
 from __future__ import annotations
 import logging
+import os
 import re
 from bs4 import BeautifulSoup
 from .rule_checks import inspect_patterns
@@ -55,6 +56,7 @@ def validate_content(subject: str, body: str = "", html: str = "") -> dict:
             result = fn()
             if not isinstance(result,list):raise TypeError("Invalid inspection response")
             findings.extend(result)
+            coverage[name] = "complete"
         except Exception as exc:
             logger.exception("Content inspection failed: %s",name)
             coverage[name] = "failed"
@@ -92,6 +94,7 @@ def validate_content(subject: str, body: str = "", html: str = "") -> dict:
     else:
         coverage["experimental_tfidf"] = "disabled_optional"
     model_version="rules-plus-fraud-patterns-v2"
+    ml = {"completed": False, "reason": "disabled"}
     if settings.ENABLE_ML or settings.REQUIRE_ML:
         try:
             ml = classify_email(subject,combined)
@@ -114,6 +117,71 @@ def validate_content(subject: str, body: str = "", html: str = "") -> dict:
         findings.append({"code":"ML_INSPECTION_INCOMPLETE","category":"INSPECTION_FAILURE",
                          "severity":"HIGH", "confidence":1.0,
                          "message":"Required email ML inspection disabled."})
+    
+    multilingual = {
+        "completed": False,
+        "reason": "disabled"
+    }
+
+    enable_multilingual = (
+        os.getenv(
+            "OMG_ENABLE_MULTILINGUAL_ML",
+            "false"
+        ).strip().lower()
+        in {"true", "1", "yes", "on"}
+    )
+
+    if enable_multilingual:
+
+        try:
+
+            from .multilingual_classifier import classify_multilingual
+            multilingual = classify_multilingual(
+                subject,
+                combined
+            )
+
+            if multilingual.get("completed") is True:
+
+                coverage["multilingual_ml"] = "complete"
+
+                finding = multilingual.get("finding")
+
+                if finding:
+
+                    existing_ml_review = any(
+                        item.get("category")
+                        == "ML_CLASSIFICATION"
+                        and item.get("severity")
+                        == "MEDIUM"
+                        for item in findings
+                    )
+
+                    if not existing_ml_review:
+                        findings.append(finding)
+
+            else:
+
+                coverage["multilingual_ml"] = (
+                    "optional_unavailable"
+                )
+
+        except Exception:
+
+            logger.exception(
+                "Multilingual ML inspection failed"
+            )
+
+            coverage["multilingual_ml"] = (
+                "optional_unavailable"
+            )
+
+    else:
+
+        coverage["multilingual_ml"] = (
+            "disabled_optional"
+        )
+
     try:
         penalty = contextual_penalty(subject, body, html)
         coverage["contextual_signals"] = "complete"
@@ -122,5 +190,31 @@ def validate_content(subject: str, body: str = "", html: str = "") -> dict:
         penalty = 0.0
         coverage["contextual_signals"] = "optional_unavailable"
     detected_categories = sorted({str(item.get("category")) for item in findings if item.get("category") in SCAM_CATEGORIES})
-    return {"findings":findings,"coverage":coverage,"model_version":model_version,
-            "context_penalty":penalty,"detected_scam_categories":detected_categories}
+
+    logger.info(
+        "OMG CONTENT VALIDATION: findings=%s, codes=%s, coverage=%s",
+        len(findings),
+        [item.get("code") for item in findings],
+        coverage,
+    )
+    
+    
+    return {
+        "findings": findings,
+        "coverage": coverage,
+        "model_version": model_version,
+        "context_penalty": penalty,
+        "detected_scam_categories": detected_categories,
+
+        "ml_prediction": {
+            k: v
+            for k, v in ml.items()
+            if k != "finding"
+        },
+
+        "multilingual_prediction": {
+            k: v
+            for k, v in multilingual.items()
+            if k != "finding"
+        }
+    }

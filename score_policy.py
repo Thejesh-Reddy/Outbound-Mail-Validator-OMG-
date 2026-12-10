@@ -1,15 +1,17 @@
-
 """Central policy configuration for OMG."""
 
 from enum import Enum
 from math import isfinite
 from numbers import Real
 
+
 MODULE_WEIGHTS = {
     "content": 0.40,
     "url": 0.30,
     "attachments": 0.30,
 }
+
+
 
 SAFE_THRESHOLD = 85.0
 WARNING_THRESHOLD = 75.0
@@ -19,6 +21,8 @@ DEEP_INVESTIGATION_THRESHOLD = 75.0
 
 MIN_SCORE = 0.0
 MAX_SCORE = 100.0
+MIN_REPORTED_SCORE = 1.0
+MAX_REPORTED_SCORE = 99.9
 
 # Highest score a module may have while still carrying an actionable finding. Scores are reported to one decimal place, so a WARNING must stay below 85.0 even after rounding.
 WARNING_CEILING = round(SAFE_THRESHOLD - 0.1, 2)
@@ -85,6 +89,25 @@ def _project_risk(risk_points, verdict, warning_scale=None):
     low, high = SCORE_PROJECTION[verdict]
     return round(high - (high - low) * min(1.0, risk / span), 2)
 
+def normalize_confidence_score(score, verdict=None):
+    if score is None or isinstance(score, bool):
+        return None
+
+    try:
+        score = round(float(score), 2)
+    except (TypeError, ValueError):
+        return None
+
+    if not isfinite(score):
+        return None
+
+    if str(verdict).strip().upper() == "SAFE":
+        return round(min(99.0, max(98.0, score)), 2)
+
+    return round(
+        min(MAX_REPORTED_SCORE, max(MIN_REPORTED_SCORE, score)),
+        2,
+    )
 
 def project_safety_score(risk_points, verdict):
     """Map accumulated risk points onto the score range for a verdict.

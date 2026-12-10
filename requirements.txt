@@ -15,9 +15,11 @@ joblib>=1.4,<2
 numpy>=1.26,<3
 scikit-learn>=1.7,<2
 openpyxl>=3.1,<4
-pymongo>=4.9
-python-dotenv>=1.0
 PyJWT>=2.9,<3
 email-validator>=2.2,<3
 pwdlib[bcrypt]
 pwdlib[argon2]
+SQLAlchemy>=2.0,<3
+PyMySQL>=1.1,<2
+cryptography
+sentence-transformers

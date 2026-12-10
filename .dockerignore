@@ -1,7 +1,6 @@
 
 .venv/
 venv/
-.git/
 .env
 .env.*
 __pycache__/
@@ -9,3 +8,17 @@ __pycache__/
 .pytest_cache/
 .gitlab/
 *.log
+
+n-omg.env
+Content/models/*
+!Content/models/email_classifier.joblib
+*.zip
+tests/
+
+# Git repository and history
+.git
+.git/**
+.gitignore
+# Exclude multilingual ML model and Git history
+Content/models/multilingual_encoder/
+.git/

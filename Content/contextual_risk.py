@@ -47,28 +47,43 @@ def _normalize(subject: str, body: str, html: str) -> str:
 
         " ",
 
-        f"{subject or ''} {readable}"
+        f"{subject or ''}. {readable}"
 
     )[:_MAX]
 
 
 
+import unicodedata
 
+# Normalize only recognized security vocabulary, not arbitrary identifiers.
+_OBFUSCATION = str.maketrans({
+    '@':'a','4':'a','8':'b','3':'e','6':'g','9':'g',
+    '1':'i','!':'i','|':'i','0':'o','5':'s','$':'s',
+    '7':'t','+':'t','2':'z','€':'e','£':'l',
+    'а':'a','е':'e','о':'o','р':'p','с':'c','х':'x',
+    'і':'i','ј':'j','ѕ':'s','у':'y','к':'k','м':'m',
+    'α':'a','ο':'o','ρ':'p','ι':'i','ε':'e','τ':'t',
+})
+_SECURITY_WORDS = frozenset('password passwords passcode passcodes otp verification verify reset expired expiry account banking bank alert login credentials credential lottery prize winner reward urgent immediately payment transfer phishing malware ransomware download security suspended locked confirm authentication promotion sale discount free'.split())
 
-def inspect_contextual_risks(
+def normalize_obfuscated_text(text: str) -> str:
+    def convert(m):
+        token = m.group(0)
+        if re.match(r'(?i)(?:https?://|www\.)', token) or re.fullmatch(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}', token):
+            return token
+        cleaned = unicodedata.normalize('NFKC', token).casefold()
+        cleaned = ''.join(c for c in cleaned if unicodedata.category(c) != 'Cf')
+        candidate = cleaned.translate(_OBFUSCATION)
+        candidate = re.sub(r'[._*~\-·•]', '', candidate)
+        if candidate in _SECURITY_WORDS:
+            return candidate
+        # Ambiguous 1/| can represent l as well as i.
+        alternate = re.sub(r'[._*~\-·•]', '', cleaned.replace('1','l').replace('|','l').translate(_OBFUSCATION))
+        return alternate if alternate in _SECURITY_WORDS else token
+    pattern = r'https?://[^\s<>]+|www\.[^\s<>]+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|[\w@!$|+€£.*~·•\-\u200b-\u200f\u2060\ufeff]+'
+    return re.sub(pattern, convert, text or '', flags=re.I)
 
-    subject: str,
-
-    body: str,
-
-    html: str = ""
-
-) -> list[dict[str, object]]:
-
-    """Find explicit threats, credential requests and social-engineering risks."""
-
-
-def inspect_contextual_risks(
+def _inspect_original(
     subject: str,
     body: str,
     html: str = ""
@@ -729,133 +744,8 @@ def inspect_contextual_risks(
 
 
 
-    request_phrase = re.compile(
-
-        r"\b(?:reply(?:\s+to\s+(?:this\s+)?email)?\s+with|send|share|provide|forward|"
-
-        r"submit|enter|type|give|disclose|upload)\b"
-
-        r"(?:(?![.!?]).){0,120}?"
-
-        r"\b(?:passwords?|passcodes?|otps?|one[ -]?time\s+(?:password|code|passcode)|"
-
-        r"verification\s+codes?|2fa|mfa)\b",
-
-        re.IGNORECASE,
-
-    )
-
-
-
-    credential_collection = False
-
-
-
-    for match in request_phrase.finditer(text):
-
-        before = text[max(0, match.start() - 65):match.start()].lower()
-
-        clause = match.group(0).lower()
-
-
-
-        if re.search(
-
-            r"\b(?:do\s+not|don't|never|avoid|must\s+not|should\s+not|"
-
-            r"not\s+allowed\s+to|not\s+permitted\s+to|do\s+not\s+ever)\s*$",
-
-            before,
-
-        ):
-
-            continue
-
-
-
-        if re.search(
-
-            r"\b(?:not|never)\s+(?:to\s+)?(?:send|share|provide|enter|submit|"
-
-            r"forward|reply|upload|disclose)\b",
-
-            clause,
-
-        ):
-
-            continue
-
-
-
-        context_after = text[match.end():match.end() + 75]
-
-
-
-        if _has(
-
-            r"\b(?:training|awareness|policy|guide|documentation|manual|"
-
-            r"slides|brochure|article|example|tutorial|notes)\b",
-
-            clause + " " + context_after,
-
-        ) and not _has(
-
-            r"\b(?:your|their|my|corporate|company|login|account)\b.{0,30}"
-
-            r"\b(?:password|passcode|otp|verification\s+code)\b",
-
-            clause,
-
-        ):
-
-            continue
-
-
-
-        if re.match(r"^(?:enter|type)\b", clause) and not (
-
-            _has(
-
-                r"\b(?:otp|one[ -]?time\s+(?:code|passcode|password)|"
-
-                r"verification\s+code)\b",
-
-                clause,
-
-            )
-
-            or _has(
-
-                r"\b(?:within\s+\d+\s+minutes?|disabled|suspended|"
-
-                r"deactivated|do\s+not\s+contact|bypass|permanently)\b",
-
-                text,
-
-            )
-
-            or _has(
-
-                r"\b(?:suspicious|unverified|unofficial|fraudulent|fake|"
-
-                r"phishing)\b",
-
-                text[max(0, match.start() - 60):match.end() + 60],
-
-            )
-
-        ):
-
-            continue
-
-
-
-        credential_collection = True
-
-        break
-
-
+    from Content.context_analysis import credential_requests
+    credential_collection = bool(credential_requests(text))
 
     if credential_collection:
 
@@ -874,6 +764,47 @@ def inspect_contextual_risks(
 
 
     # ---------------------------------------------------------
+
+    hindi_credential_details = _has(
+        r"(?:लॉग[\s-]*(?:िन|इन)[\s-]*(?:जानकारी|विवरण)|"
+        r"पासवर्ड|ओटीपी|एक[\s-]?बार[\s-]?का[\s-]?कोड|"
+        r"सत्यापन[\s-]*(?:कोड|विवरण|जानकारी)|"
+        r"गोपनीय[\s-]*(?:सत्यापन[\s-]*)?(?:विवरण|जानकारी))",
+        text,
+    )
+
+    hindi_disclosure_request = _has(
+        r"(?:साझा(?:\s+करें)?|भेजें?|प्रदान(?:\s+करें)?|"
+        r"दर्ज(?:\s+करें)?|बताएं|भरें|अपलोड(?:\s+करें)?|"
+        r"जमा(?:\s+करें)?|ईमेल(?:\s+करें)?)",
+        text,
+    )
+
+    hindi_account_pressure = _has(
+        r"(?:असामान्य\s+गतिविधि|खाता.{0,30}(?:बंद|निलंबित|अवरुद्ध)|"
+        r"सेवा.{0,30}(?:जारी|बंद)|तुरंत|तत्काल|शीघ्र|अन्यथा)",
+        text,
+    )
+
+    hindi_awareness_or_negation = _has(
+        r"(?:जागरूकता|प्रशिक्षण|उदाहरण|पहचानने\s+के\s+लिए|रिपोर्ट\s+करें)|"
+        r"(?:साझा|भेजें?|प्रदान|दर्ज|अपलोड|जमा)\s+(?:नहीं|न|मत)\s*(?:करें)?|"
+        r"(?:नहीं|न|मत)\s+(?:साझा|भेजें?|प्रदान|दर्ज|अपलोड|जमा)",
+        text,
+    )
+
+    if (
+        hindi_credential_details
+        and hindi_disclosure_request
+        and hindi_account_pressure
+        and not hindi_awareness_or_negation
+    ):
+        flag(
+            "HINDI_CREDENTIAL_HARVESTING",
+            "CRITICAL",
+            "The message requests login or verification details under account-pressure language.",
+            confirmed=True,
+        )
 
     # PAYMENT APPROVAL BYPASS
 
@@ -909,7 +840,7 @@ def inspect_contextual_risks(
 
     bypass_patterns = (
 
-        r"\b(?:bypass|skip|ignore|circumvent|override|avoid)\b.{0,60}"
+        r"\b(?:bypass|skip|ignore|circumvent|override|avoid)\s+(?:(?:the|normal|usual|required|standard|independent|financial|payment)\s+){0,5}"
 
         r"\b(?:approval|authorization|verification|review|checks?|process|procedure|policy)\b",
 
@@ -935,54 +866,48 @@ def inspect_contextual_risks(
 
     approval_bypass = False
 
+    # Evaluate bypass evidence within individual sentences/clauses.
+    denial_item = (
+        r"(?:exceptional access|payment changes?|disclosure|"
+        r"bypass of (?:the )?(?:normal |usual |standard )?"
+        r"(?:approval|verification|authorization)(?: process)?)"
+    )
+    denial_pattern = re.compile(
+        r"no\s+" + denial_item
+        + r"(?:\s*,\s*(?:(?:or|and)\s+)?" + denial_item
+        + r"|\s+(?:or|and)\s+" + denial_item + r")*"
+        + r"\s+(?:is|are|was|were)\s+requested",
+        re.IGNORECASE,
+    )
 
+    for clause in re.split(r"[.!?;]\s+|[!?;]$", text):
+        clause = clause.strip().rstrip(".")
+        if denial_pattern.fullmatch(clause):
+            continue
 
-    for expression in bypass_patterns:
-
-        for match in re.finditer(expression, text, re.IGNORECASE):
-
-            before = text[max(0, match.start() - 35):match.start()].lower()
-
-
-
-            if re.search(
-
-                r"\b(?:never|do\s+not|don't|must\s+not|should\s+not)\s*$",
-
-                before,
-
-            ):
-
-                continue
-
-
-
-            approval_bypass = True
-
-            break
-
-
-
+        for expression in bypass_patterns:
+            for match in re.finditer(expression, clause, re.IGNORECASE):
+                before = clause[:match.start()]
+                if re.search(
+                    r"\b(?:never|do\s+not|don't|must\s+not|"
+                    r"should\s+not|shall\s+not)\s*$",
+                    before, re.IGNORECASE,
+                ):
+                    continue
+                approval_bypass = True
+                break
+            if approval_bypass:
+                break
         if approval_bypass:
-
             break
-
-
 
     if money_context and payment_action and approval_bypass:
-
         flag(
-
             "PAYMENT_APPROVAL_BYPASS",
-
             "CRITICAL",
-
             "Payment or transfer instructions explicitly bypass approval or independent verification.",
-
             confirmed=True,
-
         )
-
 
 
     # ---------------------------------------------------------
@@ -1794,101 +1719,41 @@ def inspect_contextual_risks(
     # ---------------------------------------------------------
 
     # ---------------------------------------------------------
-    # PROMOTIONAL SPAM / UNSOLICITED MARKETING
-    # Policy: unsolicited commercial promotions are blocked.
-    # ---------------------------------------------------------
-
-    discount_claim = _has(
-        r"\b(?:up to\s*)?\d{1,3}\s*%\s*(?:off|discounts?)\b"
-        r"|\bexclusive\s+(?:deals?|offers?)\b"
-        r"|\b(?:biggest|mega|huge|massive|special)\s+(?:shopping\s+)?sales?\b"
-        r"|\bhuge\s+discounts?\b"
-        r"|\bspecial\s+offers?\b"
-        r"|\b(?:discounts?|offers?)\s+on\s+(?:electronics|clothing|"
-        r"fashion|appliances|accessories|products?)\b",
-        text,
-    )
-
-    promotional_urgency = _has(
-        r"\bonly today\b"
-        r"|\blimited[- ]time\b"
-        r"|\bfinal reminder\b"
-        r"|\bdon't miss (?:this|out)\b"
-        r"|\blast chance\b"
-        r"|\bexpires? today\b"
-        r"|\bavailable for a limited time\b"
-        r"|\bact now\b"
-        r"|\bwhile stocks last\b",
-        text,
-    )
-
-    promotional_call_to_action = _has(
-        r"\b(?:shop now|buy now|click below|claim your discount|"
-        r"visit our website|explore our collections|"
-        r"subscribe today|book a free consultation|"
-        r"claim your offer|register now|"
-        r"explore our latest collections|"
-        r"learn more|contact us today|get started today)\b",
-        text,
-    )
-
+    # Commercial outreach is a review signal, not confirmed fraud.
     marketing_language = _has(
-        r"\b(?:digital marketing services|seo services|"
-        r"social media marketing|google ads management|"
-        r"increase your website traffic|generate leads|"
-        r"improve your online presence|"
-        r"promotional offer|shopping sale|"
-        r"premium service subscription|"
-        r"exclusive discounts?|special offers?|"
-        r"latest collections?|shopping opportunity|"
-        r"limited[- ]time offers?|"
-        r"marketing services|advertising services|"
-        r"our products|our services|"
-        r"free consultation|affordable prices?)\b",
-        text,
+        r"\b(?:digital marketing|seo services|website (?:design|development|redesign)|"
+        r"social media marketing|lead generation|wellness packages|product promotions|"
+        r"promotional (?:offers?|catalogue|plans)|special offers?|exclusive discounts?|"
+        r"holiday packages|referral link|affiliate commission|partner link|referral url)\b", text
     )
-
-    # Detect clear commercial solicitations even when a particular
-    # discount/urgency phrase is absent.
-    commercial_solicitation = (
-        marketing_language and promotional_call_to_action
+    promotional_call_to_action = _has(
+        r"\b(?:book a free consultation|contact us today|visit our website|"
+        r"explore our (?:latest|seasonal|special) (?:promotional )?(?:offers?|products?|deals?)|explore our latest|check out our latest|shop now|buy now|apply today|"
+        r"register today|subscribe|purchase|download|book your|use my|using my|"
+        r"receive a commission|earn an affiliate commission)\b", text
     )
+    discount_claim = _has(r"\b(?:discounts?|\d{1,3}\s*%\s*(?:off|cashback)|special offers?)\b", text)
+    promotional_urgency = _has(r"\b(?:limited[- ]time|act now|click now|deal will disappear|today only|don't miss)\b", text)
+    if marketing_language and promotional_call_to_action:
+        flag("UNSOLICITED_MARKETING", "MEDIUM",
+             "Commercial outreach requires recipient-consent review.",
+             confirmed=False, confidence=0.85)
+    elif discount_claim and (promotional_urgency or promotional_call_to_action):
+        flag("PROMOTIONAL_DISCOUNT_SPAM", "MEDIUM",
+             "Promotional discount with an engagement request.",
+             confirmed=False, confidence=0.85)
 
-    if (
-        discount_claim
-        and (promotional_urgency or promotional_call_to_action)
+    # Chain forwarding with a reward or superstition.
+    if _has(r"\bforward\b.{0,60}\b\d+\s+(?:friends|contacts|people|(?:whatsapp )?groups)\b", text) and _has(
+        r"\b(?:good luck|bad luck|surprise gift|free recharge|special opportunity)\b", text
     ):
-        flag(
-            "PROMOTIONAL_DISCOUNT_SPAM",
-            "CRITICAL",
-            "Unsolicited commercial discount advertising detected; promotional marketing is blocked by policy.",
-            confirmed=True,
-            confidence=0.98,
-        )
-    elif commercial_solicitation:
-        flag(
-            "UNSOLICITED_MARKETING",
-            "CRITICAL",
-            "Unsolicited marketing solicitation promotes commercial services and asks the recipient to engage; blocked by policy.",
-            confirmed=True,
-            confidence=0.95,
-        )
-    elif discount_claim and promotional_call_to_action:
-        flag(
-            "PROMOTIONAL_ADVERTISEMENT",
-            "CRITICAL",
-            "Commercial discount advertisement detected; promotional marketing is blocked by policy.",
-            confirmed=True,
-            confidence=0.95,
-        )
-    elif marketing_language and promotional_urgency:
-        flag(
-            "UNSOLICITED_MARKETING",
-            "CRITICAL",
-            "Urgent commercial marketing language detected; blocked by policy.",
-            confirmed=True,
-            confidence=0.95,
-        )
+        flag("CHAIN_FORWARDING_SPAM", "MEDIUM", "Reward-based mass forwarding.", confirmed=False, confidence=0.88)
+
+    # Marketing after explicit opt-out.
+    if _has(r"\b(?:requested to unsubscribe|opted out|withdrawn consent)\b", text) and _has(
+        r"\b(?:continue receiving|continue sending|remains in our active marketing database)\b", text
+    ):
+        flag("UNSUBSCRIBE_REQUEST_VIOLATION", "MEDIUM", "Marketing continues after a stated opt-out.", confirmed=False, confidence=0.90)
 
     # ---------------------------------------------------------
     # FAKE GIVEAWAY AND SHIPPING-FEE SCAM
@@ -1930,9 +1795,9 @@ def inspect_contextual_risks(
     elif giveaway_claim and not giveaway_awareness:
         flag(
             "UNVERIFIED_GIVEAWAY",
-            "CRITICAL",
-            "An unsolicited free gift or prize claim is detected; blocked by promotional-spam policy.",
-            confirmed=True,
+            "MEDIUM",
+            "An unsolicited free gift or prize claim is detected; requires review.",
+            confirmed=False,
             confidence=0.95,
         )
 
@@ -1966,10 +1831,371 @@ def inspect_contextual_risks(
     ):
         flag(
             "PROMOTIONAL_LINK_PRESSURE",
-            "CRITICAL",
-            "A promotional message directs the recipient to an offer, discount or giveaway link; blocked by policy.",
-            confirmed=True,
+            "MEDIUM",
+            "A promotional message directs the recipient to an offer, discount or giveaway link; requires review.",
+            confirmed=False,
             confidence=0.95,
         )
 
+    # 1. Affiliate and referral promotional spam.
+    referral_link = _has(
+        r"\b(?:referral link|referral url|affiliate link|"
+        r"partner link|invitation link|special booking link)\b",
+        text
+    )
+
+    referral_benefit = _has(
+        r"\b(?:referral commission|affiliate commission|"
+        r"referral bonus|referral benefits|"
+        r"earn a commission|receive a commission|"
+        r"generates a commission)\b", text
+    )
+
+    if referral_link and referral_benefit:
+        flag("AFFILIATE_REFERRAL_PROMOTION", "MEDIUM",
+             "Commercial referral promotion with a financial incentive.",
+             confirmed=False, confidence=0.85)
+
+
+    # 2. Chain forwarding and reward manipulation.
+    mass_forwarding = _has(
+        r"\bforward\b.{0,60}\b\d+\s+"
+        r"(?:friends|contacts|people|groups|"
+        r"whatsapp groups|recipients)\b", text
+    )
+
+    forwarding_incentive = _has(
+        r"\b(?:good luck|bad luck|surprise gift|"
+        r"free recharge|special opportunity|"
+        r"receive a reward|claim your reward|"
+        r"avoid losing)\b", text
+    )
+
+    if mass_forwarding and forwarding_incentive:
+        flag("CHAIN_FORWARDING_SPAM", "MEDIUM",
+             "Mass forwarding is encouraged using rewards or superstition.",
+             confirmed=False, confidence=0.88)
+
+
+    # 3. Excessive promotional discount.
+    extreme_discount = _has(
+        r"\b(?:[89]\d|100)\s*%\s*"
+        r"(?:off|discount|cashback)\b", text
+    )
+
+    promotional_action = _has(
+        r"\b(?:shop now|buy now|click now|"
+        r"start shopping|claim your cashback|"
+        r"limited[- ]time offers?|"
+        r"deal will disappear)\b", text
+    )
+
+    if extreme_discount and promotional_action:
+        flag("EXCESSIVE_DISCOUNT_PROMOTION", "MEDIUM",
+             "An extreme promotional discount encourages immediate engagement.",
+             confirmed=False, confidence=0.85)
+
+
+    # 4. Exaggerated business automation claims.
+    unrealistic_business_claim = _has(
+        r"\b(?:replace\s+\d+\s+employees|"
+        r"reduce operational costs by 90%|"
+        r"guarantees? a \d{3,}% increase|"
+        r"unlimited business growth|"
+        r"without any manual effort)\b", text
+    )
+
+    business_promotion = _has(
+        r"\b(?:ai tool|ai technology|automation platform|"
+        r"install our tool|subscribe today|"
+        r"exclusive demonstration)\b", text
+    )
+
+    if unrealistic_business_claim and business_promotion:
+        flag("EXAGGERATED_BUSINESS_PROMOTION", "MEDIUM",
+             "A commercial product makes exaggerated performance claims.",
+             confirmed=False, confidence=0.85)
+
+
+    # 5. Guaranteed investment returns.
+    investment_promotion = _has(
+        r"\b(?:investment plan|investment opportunity|"
+        r"investment packages|invest today|"
+        r"invest in our)\b", text
+    )
+
+    guaranteed_returns = _has(
+        r"\b(?:guaranteed high returns|"
+        r"guaranteed returns|guaranteed profits|"
+        r"assured high returns|risk[- ]free returns)\b",
+        text
+    )
+
+    if investment_promotion and guaranteed_returns:
+        flag("UNVERIFIED_INVESTMENT_PROMOTION", "MEDIUM",
+             "An investment promotion makes unverified return guarantees.",
+             confirmed=False, confidence=0.88)
+
+
+    # 6. Continued marketing after unsubscribe.
+    unsubscribe_requested = _has(
+        r"\b(?:requested to unsubscribe|"
+        r"previously unsubscribed|"
+        r"opted out|withdrawn consent|"
+        r"requested removal)\b", text
+    )
+
+    continued_marketing = _has(
+        r"\b(?:continue receiving|"
+        r"remains in our active marketing database|"
+        r"continue sending promotional emails|"
+        r"will still receive|"
+        r"continue receiving our weekly)\b", text
+    )
+
+    if unsubscribe_requested and continued_marketing:
+        flag("UNSUBSCRIBE_REQUEST_VIOLATION", "MEDIUM",
+             "Marketing continues despite a stated unsubscribe request.",
+             confirmed=False, confidence=0.90)
+
+
+    # 7. Promotional loan solicitation.
+    promotional_loan = _has(
+        r"\b(?:instant personal loan|"
+        r"quick loan approval|"
+        r"instant loan approval|"
+        r"pre[- ]approved loan)\b", text
+    )
+
+    loan_incentive = _has(
+        r"\b(?:minimal documentation|"
+        r"apply today|exclusive opportunity|"
+        r"quick approval|low interest rates)\b", text
+    )
+
+    if promotional_loan and loan_incentive:
+        flag("PROMOTIONAL_LOAN_SOLICITATION", "MEDIUM",
+             "A promotional loan offer encourages rapid application.",
+             confirmed=False, confidence=0.82)
+
+
+    # 8. Promotional attachment lure.
+    promotional_attachment = _has(
+        r"\b(?:attached promotional image|"
+        r"attached recruitment poster|"
+        r"attached coupon|"
+        r"attached promotional brochure)\b", text
+    )
+
+    attachment_action = _has(
+        r"\b(?:open|check|view|download|review)\b",
+        text
+    )
+
+    if promotional_attachment and attachment_action:
+        flag("PROMOTIONAL_ATTACHMENT_REVIEW", "MEDIUM",
+             "A promotional message encourages opening an attachment.",
+             confirmed=False, confidence=0.82)
+
+
+
     return findings
+
+
+def _inspect_marketing_intent(
+    subject: str,
+    body: str = "",
+    html: str = ""
+) -> list[dict]:
+
+    text = _normalize(subject, body, html)
+
+    findings = []
+
+    def add(code, message, confidence=0.85):
+
+        findings.append({
+            "code": code,
+            "category": "PROMOTIONAL_SPAM",
+            "severity": "MEDIUM",
+            "confirmed": False,
+            "confidence": confidence,
+            "message": message
+        })
+
+    promotion = _has(
+        r"\b(?:special offer|exclusive offer|"
+        r"limited.time offer|discount|cashback|"
+        r"weekly deals|latest campaign|"
+        r"promotional offer|product offer|"
+        r"seasonal sale|clearance sale)\b",
+        text
+    )
+
+    sales_outreach = _has(
+        r"\b(?:introductory consultation|"
+        r"came across your website|"
+        r"came across your company|"
+        r"help your business grow|"
+        r"generate more leads|"
+        r"reduce your operating costs|"
+        r"schedule a quick call|"
+        r"free business consultation)\b",
+        text
+    )
+
+    commercial_service = _has(
+        r"\b(?:our services|our solution|"
+        r"marketing services|workflow service|"
+        r"business solutions|sales growth|"
+        r"operating costs|lead generation|"
+        r"consulting services)\b",
+        text
+    )
+
+    engagement = _has(
+        r"\b(?:contact us|reply today|"
+        r"register now|shop now|claim now|"
+        r"book a call|schedule a call|"
+        r"learn more|explore our|"
+        r"if you are interested)\b",
+        text
+    )
+
+    consent = _has(
+        r"\b(?:you subscribed|you opted in|"
+        r"as requested|requested information|"
+        r"your existing subscription|"
+        r"following our agreed discussion|"
+        r"as agreed during our meeting)\b",
+        text
+    )
+
+    unrealistic_claim = _has(
+        r"\b(?:guaranteed returns|"
+        r"double your money|"
+        r"risk.free investment|"
+        r"overnight earnings|"
+        r"guaranteed income|"
+        r"instant wealth)\b",
+        text
+    )
+
+    clickbait = _has(
+        r"\b(?:you won't believe|"
+        r"discover the secret|"
+        r"shocking discovery|"
+        r"exclusive reveal|"
+        r"hidden opportunity|"
+        r"secret method)\b",
+        text
+    )
+
+    affiliate = _has(
+        r"\b(?:affiliate program|"
+        r"affiliate commission|"
+        r"referral bonus|"
+        r"earn commission|"
+        r"referral reward)\b",
+        text
+    )
+
+    opted_out = _has(
+        r"\b(?:previously unsubscribed|"
+        r"requested removal|"
+        r"withdrawn consent|"
+        r"requested to unsubscribe)\b",
+        text
+    )
+
+    continued_sending = _has(
+        r"\b(?:continue sending|"
+        r"continue receiving|"
+        r"will still receive)\b",
+        text
+    )
+
+    if sales_outreach and commercial_service and not consent:
+
+        add(
+            "COLD_PITCHING_INTENT",
+            "The message contains commercial sales "
+            "outreach without established consent "
+            "in the available content.",
+            0.88
+        )
+
+    if promotion and engagement and not consent:
+
+        add(
+            "PROMOTIONAL_MARKETING_INTENT",
+            "Promotional content encourages "
+            "commercial engagement.",
+            0.85
+        )
+
+    if unrealistic_claim:
+
+        add(
+            "DECEPTIVE_PROMOTION_INTENT",
+            "The message contains potentially "
+            "misleading commercial claims.",
+            0.90
+        )
+
+    if clickbait and engagement:
+
+        add(
+            "CLICKBAIT_ENGAGEMENT",
+            "Curiosity-based language encourages "
+            "recipient engagement.",
+            0.85
+        )
+
+    if affiliate and engagement and not consent:
+
+        add(
+            "AFFILIATE_SOLICITATION",
+            "Affiliate or referral incentives "
+            "encourage commercial engagement.",
+            0.85
+        )
+
+    if opted_out and continued_sending:
+
+        add(
+            "CONTINUED_MARKETING_AFTER_OPTOUT",
+            "The message indicates continued "
+            "marketing after a stated opt-out.",
+            0.92
+        )
+
+    return findings
+
+
+def inspect_contextual_risks(subject: str, body: str = "", html: str = "") -> list[dict]:
+    original = _inspect_original(
+        subject, body, html
+    )
+
+    original.extend(
+        _inspect_marketing_intent(
+            subject, body, html
+        )
+    )
+    # Scan normalized visible text separately; preserve original HTML and URLs.
+    visible = BeautifulSoup(html or "", "html.parser").get_text(" ", strip=True)
+    ns, nb, nh = map(normalize_obfuscated_text, (subject or "", body or "", visible))
+    extra = _inspect_original(ns, nb, nh) if (ns, nb, nh) != (subject or "", body or "", visible) else []
+    result = {}
+    ranks = {"MINOR": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+    extra.extend(
+        _inspect_marketing_intent(ns, nb, nh)
+    )
+    
+    for item in original + extra:
+        code = item["code"]
+        rank = lambda x: (bool(x.get("confirmed")), ranks.get(x.get("severity"), 0), x.get("confidence", 0))
+        if code not in result or rank(item) > rank(result[code]):
+            result[code] = item
+    return list(result.values())
