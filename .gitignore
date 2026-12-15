@@ -1,73 +1,23 @@
-
-# ==============================
-# Python
-# ==============================
-__pycache__/
-*.py[cod]
+.git
+.github
+.gitlab
+.venv
+venv
+env
+__pycache__
+**/__pycache__
+*.pyc
 *.pyo
-*.pyd
-.Content/__pycache__/
-*.py[cod]
-*.pyo
-*.pyd
-.URL/__pycache__/
-*.py[cod]
-*.pyo
-*.pyd
-.Attachments/__pycache__/
-*.py[cod]
-*.pyo
-*.pyd
-
-
-# ==============================
-# Virtual environments
-# ==============================
-venv/
-.venv/
-env/
-ENV/
-
-# ==============================
-# Environment variables and secrets
-# ==============================
-.env
-.env.*
-*.env
-!.env.example
-*.pem
-*.key
-secrets/
-credentials/
-
-# ==============================
-# IDE and editor
-# ==============================
-.vscode/
-.idea/
-*.swp
-*.swo
-
-# ==============================
-# Logs
-# ==============================
 *.log
-logs/
-
-# ==============================
-# Temporary files
-# ==============================
-tmp/
-temp/
-*.tmp
-*.bak
-.DS_Store
-Thumbs.db
-
-# ==============================
-# Local dev scripts
-# ==============================
-run_local.bat
-
-# Exclude multilingual ML model
+*.zip
+.env
+*.env
+.pytest_cache
+.idea
+.vscode
+OMG_Attachment_Tests/
+OMG_*_Results.csv
+OMG_*_Training.csv
+Content/models/*candidate*
+Content/models/*backup*
 Content/models/multilingual_encoder/

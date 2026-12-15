@@ -620,8 +620,7 @@ def evaluate_email(
         reasons.append("Additional investigation is pending.")
 
     elif (
-        investigation_status is InvestigationStatus.NOT_REQUIRED
-        and investigation_required
+        investigation_required
     ):
         verdict = Verdict.WARNING
         reasons.append("Lowest module score requires additional investigation.")

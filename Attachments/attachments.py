@@ -4,7 +4,8 @@ Python 3.10+. All untrusted content is size bounded before inspection. This modu
 is a *policy plus signature plus optional malware* gate, not a proof of safety.
 """
 from __future__ import annotations
-
+import csv
+import io
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
@@ -27,7 +28,7 @@ Image.MAX_IMAGE_PIXELS = 20_000_000
 
 EXTENSIONS = frozenset({
     ".pdf", ".txt", ".csv", ".json", ".png", ".jpg", ".jpeg",
-    ".gif", ".docx", ".xlsx", ".pptx", ".zip",
+    ".gif", ".html", ".eml", ".tiff", ".log", ".rtf", ".xml", ".bmp", ".docx", ".xlsx", ".pptx", ".zip",
 })
 OFFICE_ROOTS = {
     ".docx": "word/document.xml",
@@ -45,7 +46,7 @@ DANGEROUS_SUFFIXES = frozenset({
     ".exe", ".dll", ".com", ".scr", ".msi", ".bat", ".cmd",
     ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta",
     ".jar", ".class", ".sh", ".py", ".php", ".phtml", ".jsp",
-    ".asp", ".aspx", ".html", ".htm", ".svg", ".lnk", ".url",
+    ".asp", ".aspx", ".htm", ".svg", ".lnk", ".url",
     ".iso", ".img", ".reg", ".cpl", ".chm", ".app", ".dmg",
     ".docm", ".xlsm", ".pptm", ".xlam", ".xlsb",
 })
@@ -127,25 +128,83 @@ def _filename(name: str) -> tuple[str, str]:
     if len(parts) < 2 or not parts[-1]:
         raise UnsafeAttachment("NO_EXTENSION", "An explicitly allowed file extension is required")
     ext = "." + parts[-1]
-    if any("." + p in DANGEROUS_SUFFIXES for p in parts[1:]):
+    if any("." + p in DANGEROUS_SUFFIXES or (p == "html" and i != len(parts)-1) for i,p in enumerate(parts) if i > 0):
         raise UnsafeAttachment("DANGEROUS_EXTENSION", "Executable, script or macro-enabled attachment extension")
     if ext not in EXTENSIONS:
         raise UnsafeAttachment("UNSUPPORTED_EXTENSION", f"Extension {ext} is not on the allowed list")
     return name, ext
 
 
+def _validate_csv_formulas(value: str) -> None:
+    try:
+        reader = csv.reader(
+            io.StringIO(value),
+            strict=True
+        )
+
+        for row_number, row in enumerate(reader, 1):
+            for column_number, cell in enumerate(row, 1):
+
+                normalized = cell.lstrip(" \t\r\n\ufeff")
+
+                if not normalized:
+                    continue
+
+                # Allow ordinary signed numeric values.
+                if re.fullmatch(
+                    r"[+-]?\d+(?:\.\d+)?",
+                    normalized
+                ):
+                    continue
+
+                if normalized.startswith(("=", "+", "-", "@")):
+                    raise UnsafeAttachment(
+                        "CSV_FORMULA_INJECTION",
+                        (
+                            "Potential spreadsheet formula "
+                            f"injection at row {row_number}, "
+                            f"column {column_number}"
+                        )
+                    )
+
+    except csv.Error as exc:
+        raise UnsafeAttachment(
+            "INVALID_CSV",
+            "Invalid CSV document"
+        ) from exc
+
+
 def _text_check(data: bytes, ext: str) -> None:
     try:
         value = data.decode("utf-8-sig", errors="strict")
     except UnicodeError as exc:
-        raise UnsafeAttachment("INVALID_TEXT", "Text must be valid UTF-8") from exc
-    if "\x00" in value or any(ord(c) < 32 and c not in "\t\n\r\f" for c in value):
-        raise UnsafeAttachment("BINARY_DISGUISED_AS_TEXT", "Text file contains binary control characters")
+        raise UnsafeAttachment(
+            "INVALID_TEXT",
+            "Text must be valid UTF-8"
+        ) from exc
+
+    if "\x00" in value or any(
+        ord(c) < 32 and c not in "\t\n\r\f"
+        for c in value
+    ):
+        raise UnsafeAttachment(
+            "BINARY_DISGUISED_AS_TEXT",
+            "Text file contains binary control characters"
+        )
+
+    # NEW: CSV formula injection validation
+    if ext == ".csv":
+        _validate_csv_formulas(value)
+
+    # Existing JSON validation
     if ext == ".json":
         try:
             json.loads(value)
         except (ValueError, RecursionError) as exc:
-            raise UnsafeAttachment("INVALID_JSON", "Invalid JSON document") from exc
+            raise UnsafeAttachment(
+                "INVALID_JSON",
+                "Invalid JSON document"
+            ) from exc
 
 
 def _pdf_check(data: bytes, policy: Policy) -> None:
@@ -314,7 +373,22 @@ def _inspect_content(name: str, data: bytes, policy: Policy, *, depth: int, rema
                 raise
             except (OSError, ValueError, SyntaxError, UnidentifiedImageError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
                 raise UnsafeAttachment("INVALID_IMAGE", "Image could not be safely decoded or exceeds pixel limits") from exc
-    elif ext in {".txt", ".csv", ".json"}:
+    elif ext in {".tiff", ".bmp"}:
+        try:
+            with Image.open(BytesIO(data)) as pic:
+                if pic.format != {".tiff":"TIFF", ".bmp":"BMP"}[ext] or getattr(pic,"n_frames",1)>20:
+                    raise ValueError("Image format or frame limit")
+                for i in range(getattr(pic,"n_frames",1)):
+                    pic.seek(i)
+                    if pic.width*pic.height > 20_000_000: raise ValueError("Pixel limit")
+                    pic.load()
+        except Exception as exc:
+            raise UnsafeAttachment("INVALID_IMAGE", "Image format or decoding failed") from exc
+    elif ext in {".html", ".eml", ".rtf", ".xml"}:
+        from .extra_formats import extract_passive
+        try: extract_passive(ext,data)
+        except Exception as exc: raise UnsafeAttachment("UNSAFE_DOCUMENT", "Document is active, malformed or outside supported passive subset") from exc
+    elif ext in {".txt", ".csv", ".json", ".log"}:
         _text_check(data, ext)
     elif ext in OFFICE_ROOTS or ext == ".zip":
         if not zipfile.is_zipfile(BytesIO(data)):

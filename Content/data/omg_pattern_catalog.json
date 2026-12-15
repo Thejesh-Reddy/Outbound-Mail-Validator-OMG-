@@ -1,7 +1,7 @@
 {
   "catalog_name": "OMG Outbound Email Inspection Pattern Catalog",
   "version": "1.0.0",
-  "pattern_count": 156,
+  "pattern_count": 157,
   "decision_values": [
     "SAFE",
     "RESTRICTED"
@@ -1906,6 +1906,18 @@
       "implementation_status": "catalog_only",
       "default_action": "RESTRICTED_IF_CONFIRMED_OR_REQUIRED_CHECK_INCOMPLETE",
       "notes": "Catalog entry is a detection requirement, not proof of malicious intent."
+    },
+    {
+      "id": "OMG-157",
+      "number": 157,
+      "code": "LINK_DETAIL_HARVESTING_LURE",
+      "name": "Link-Based Detail Harvesting Lure",
+      "category": "phishing_and_impersonation",
+      "description": "A message asks the recipient to click a link and share personal, login or banking details (for example name, bank details, bank password) without naming a single specific OTP/credential keyword.",
+      "validation_method": "Combine text signals with sender, URL/domain checks and context; avoid treating a single generic word alone as malicious.",
+      "implementation_status": "implemented",
+      "default_action": "RESTRICTED_IF_CONFIRMED_OR_REQUIRED_CHECK_INCOMPLETE",
+      "notes": "Implemented by a runtime inspection check (Content/data/omg_rules.json); this does not imply full detection coverage or verified maliciousness."
     }
   ]
 }

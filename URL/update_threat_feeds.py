@@ -1,4 +1,6 @@
 """Refresh approved OMG feeds. Configure feed URLs via environment variables."""
+import idna
+import csv
 import argparse
 import ipaddress
 import os
@@ -9,7 +11,7 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 FEEDS = {
-    'malicious_urls.txt': ('OMG_MALICIOUS_URL_FEED', 'url'),
+    'malicious_urls.txt': ('OMG_MALICIOUS_URL_FEED', 'mixed'),
     'phishing_urls.txt': ('OMG_PHISHING_URL_FEED', 'url'),
     'malicious_domains.txt': ('OMG_MALICIOUS_DOMAIN_FEED', 'domain'),
     'adult_domains.txt': ('OMG_ADULT_DOMAIN_FEED', 'domain'),
@@ -21,14 +23,75 @@ def normalize(raw, kind):
     line = raw.strip()
     if not line or line.startswith(('#', '!')):
         return None
+    if kind == 'mixed':
+                # Support URLHaus domain-anchor rules with $all.
+        if line.startswith("||"):
+            if not line.endswith("^$all"):
+                return None
+
+            candidate = line[2:-5]
+
+            if (
+                not candidate
+                or any(c.isspace() for c in candidate)
+                or any(c in candidate for c in "|*^$\\")
+            ):
+                return None
+
+            # Reuse existing mixed-format validation.
+            return normalize(candidate, "mixed")
+        
+        full = normalize(line, 'url')
+        if full:
+            return full
+        # Exact domain anchors are host-wide rules; never reinterpret wildcards.
+        anchor = re.fullmatch(r"\|\|([^/|*^$\\\\]+)\^", line)
+        if anchor:
+            value = normalize(anchor.group(1), "mixed")
+            return value if value and value.startswith("host:") else None
+        if len(line) > 8000 or any(c.isspace() for c in line) or any(c in line for c in "|*^$\\\\"):
+            return None
+        try:
+            p = urlsplit("//" + line)
+            if not p.hostname or p.username is not None or p.password is not None or p.fragment:
+                return None
+            port = p.port
+            try:
+                host = str(ipaddress.ip_address(p.hostname))
+            except ValueError:
+                host = idna.encode(p.hostname.rstrip("."), uts46=True).decode().lower()
+                if "." not in host:
+                    return None
+            if p.path or p.query or port is not None:
+                return "url-noscheme:" + line
+            return "host:" + host
+        except (ValueError, UnicodeError, idna.IDNAError):
+            return None
     if kind == 'url':
+        # Accept plain URLs, URLHaus CSV records and exact anchored URL filters.
+        if line.startswith('|') and not line.startswith('||') and line.endswith('|'):
+            line = line[1:-1]
+        if not line.lower().startswith(('http://', 'https://')):
+            try:
+                fields = next(csv.reader([line], strict=True))
+                if len(fields) >= 3 and fields[0].isdigit():
+                    line = fields[2].strip()
+            except (csv.Error, StopIteration):
+                return None
         try:
             p = urlsplit(line)
-            if p.scheme in ('http', 'https') and p.hostname and not p.username and not any(c.isspace() for c in line):
-                return line
-        except ValueError:
-            pass
-        return None
+            if (p.scheme not in ('http', 'https') or not p.hostname
+                    or p.username is not None or p.password is not None
+                    or len(line) > 8192 or any(c.isspace() or ord(c) < 32 for c in line)):
+                return None
+            p.port
+            try:
+                ipaddress.ip_address(p.hostname)
+            except ValueError:
+                idna.encode(p.hostname.rstrip('.'), uts46=True)
+            return line
+        except (ValueError, UnicodeError, idna.IDNAError):
+            return None
     fields = line.split('#', 1)[0].split()
     if len(fields) == 2 and fields[0] in ('0.0.0.0', '127.0.0.1', '::'):
         line = fields[1]
@@ -37,10 +100,13 @@ def normalize(raw, kind):
     else:
         return None
     try:
-        line = line.rstrip('.').lower().encode('idna').decode('ascii')
+        line = idna.encode(
+            line.rstrip('.').lower(),
+            uts46=True
+        ).decode('ascii')
         ipaddress.ip_address(line)
         return None
-    except UnicodeError:
+    except (UnicodeError, idna.IDNAError):
         return None
     except ValueError:
         pass
@@ -60,9 +126,23 @@ def refresh(target, source, kind):
     body = raw.decode('utf-8-sig')
     if body.lstrip().startswith('<'):
         raise ValueError('Unexpected HTML/XML response')
-    entries = {v for line in body.splitlines() if (v := normalize(line, kind))}
+    entries = set()
+    accepted = rejected = 0
+    for line in body.splitlines():
+        if not line.strip() or line.lstrip().startswith(('#', '!')):
+            continue
+        value = normalize(line, kind)
+        if value:
+            entries.add(value)
+            accepted += 1
+        else:
+            rejected += 1
     if not entries:
-        raise ValueError('No valid entries; previous file retained')
+        raise ValueError('No valid entries (check source format)')
+    if kind in {'url', 'mixed'} and rejected / (accepted + rejected) > 0.05:
+        raise ValueError(f'Excessive invalid URL entries: {rejected}/{accepted + rejected}')
+    if rejected:
+        print(f'NOTICE {target.name}: skipped {rejected} unsupported or invalid entries')
     tmp = None
     try:
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='\n', dir=target.parent, delete=False) as f:

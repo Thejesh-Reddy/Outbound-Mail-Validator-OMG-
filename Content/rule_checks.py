@@ -8,6 +8,7 @@ from typing import Any
 from bs4 import BeautifulSoup
 from score_policy import VALID_SEVERITIES
 from Content.config import settings
+from Content.context_analysis import is_phishing_example_context
 from Content.exceptions import RuleConfigurationError
 from Content.pattern_catalog import get_catalog_summary
 
@@ -94,6 +95,10 @@ def _load_runtime_rules() -> list[dict[str, Any]]:
 
 def inspect_patterns(subject: str, html: str) -> list[dict]:
     text = extract_email_text(subject, html)
+    # A message that quotes a phishing lure as a cautionary example (not a
+    # live request) still deserves a lower-confidence review note, not a
+    # full-weight suspicious-content match.
+    example_context = is_phishing_example_context(text)
     findings, seen = [], set()
     for rule in _load_runtime_rules():
         for pattern, compiled in zip(rule["patterns"], rule["_compiled"]):
@@ -125,11 +130,20 @@ def inspect_patterns(subject: str, html: str) -> list[dict]:
                 key = (rule["code"], pattern)
                 if key not in seen:
                     seen.add(key)
+                    confidence = rule["confidence"]
+                    message = f"Matched configured suspicious-content rule: {rule['code']}."
+                    if example_context:
+                        confidence = min(confidence, 0.35)
+                        message += (
+                            " Detected inside an apparent security-awareness/alert "
+                            "message quoting the lure as an example; verify sender "
+                            "intent before treating this as a live threat."
+                        )
                     findings.append({"code": rule["code"], "category": rule["category"],
                                      "severity": rule["severity"],
-                                     "confidence": rule["confidence"],
+                                     "confidence": confidence,
                                      "confirmed": False,
-                                     "message": f"Matched configured suspicious-content rule: {rule['code']}."})
+                                     "message": message})
                 break
     findings.extend(_inspect_builtin_threats(text))
     return findings

@@ -13,7 +13,7 @@ MAX_TEXT_LENGTH = 200_000
 MAX_DECODED_ITEMS = 10
 
 INVISIBLE_CHARS = re.compile(
-    r"[\u200b\u200c\u200d\u2060\ufeff\u00ad]"
+    r"[\u200b\u200c\u200d\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\u00ad]"
 )
 
 BASE64_PATTERN = re.compile(
@@ -108,7 +108,7 @@ def email_to_text(subject: str, body: str) -> str:
     for decoded in decode_base64_candidates(original):
         variants.append(normalize_content(decoded))
 
-    return " ".join(
+    return "\n".join(
         dict.fromkeys(
             item for item in variants if item
         )

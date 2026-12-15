@@ -27,7 +27,11 @@ _MAX_URL_LENGTH = 8192
 
 # A body that is only a URL is still valid email text. BeautifulSoup warns when
 # input resembles a URL/filename; that warning is irrelevant to link inspection.
-warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
+def _parse_document(value):
+    # Scope the warning filter to parsing, including unittest warning overrides.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", MarkupResemblesLocatorWarning)
+        return BeautifulSoup(value, "html.parser")
 
 
 # Extract explicit HTTP(S) and bare www. links from email text.
@@ -35,6 +39,7 @@ URL_PATTERN = re.compile(
     r"""(?<![A-Za-z0-9@.])"""
     r"""(?:"""
     r"""(?:https?|hxxps?)(?::|\[:\])//[^\s<>"']+"""
+    r"""|(?:javascript|vbscript|data|file|filesystem):[^\s<>"\']+"""
     r"""|(?:ftp|ftps)://[^\s<>"']+"""
     r"""|//[^\s<>"']+"""
     r"""|(?:[a-z0-9-]+\.)+(?:example|invalid|test|localhost)(?:[/?#][^\s<>"']*)?"""
@@ -56,7 +61,7 @@ BENIGN_SCHEMES = frozenset({
 # Schemes that can execute or inline active content. A link using one of
 # these in outbound mail is unambiguously hostile.
 DANGEROUS_SCHEMES = frozenset({
-    "javascript", "vbscript", "file", "filesystem",
+    "javascript", "vbscript", "file", "filesystem", "data",
 })
 
 # Severity metadata for every finding this module can emit. The scoring
@@ -64,6 +69,7 @@ DANGEROUS_SCHEMES = frozenset({
 # finding to LOW.
 FINDING_SEVERITIES = {
     "INSECURE_HTTP_URL": "MEDIUM",
+    "DOCUMENTATION_IP": "HIGH",
     "NONSTANDARD_URL_PORT": "MEDIUM",
     "LOOKALIKE_DOMAIN": "HIGH",
     "DECEPTIVE_SUBDOMAIN": "HIGH",
@@ -75,7 +81,7 @@ FINDING_SEVERITIES = {
     "EXCESSIVE_URL_LENGTH": "MEDIUM",
     "SUSPICIOUS_ARCHIVE_DOWNLOAD": "MEDIUM",
     "SUSPICIOUS_URL_PATH": "MEDIUM",
-    "RESERVED_INVALID_DOMAIN": "MEDIUM",
+    "RESERVED_INVALID_DOMAIN": "HIGH",
     "RESERVED_EXAMPLE_DOMAIN": "MEDIUM",
     "OBFUSCATED_URL": "MEDIUM",
     "NONPUBLIC_IP": "MEDIUM",
@@ -87,8 +93,8 @@ FINDING_SEVERITIES = {
     "URL_LIMIT_EXCEEDED": "HIGH",
     "DANGEROUS_URL_SCHEME": "CRITICAL",
     "NON_HTTP_LINK": "MEDIUM",
-    "MALFORMED_URL": "MEDIUM",
-    "INVALID_HOSTNAME": "MEDIUM",
+    "MALFORMED_URL": "HIGH",
+    "INVALID_HOSTNAME": "HIGH",
     "INSECURE_LOGIN_URL": "MEDIUM",
     "IP_ADDRESS_LINK": "MEDIUM",
     "URL_CREDENTIALS_PRESENT": "HIGH",
@@ -273,6 +279,38 @@ def _advanced_findings(p, host):
                 pass
     return out
 
+# Outbound policy: defanged links with a matching sensitive-action hostname
+# and path are blocked for review. This is not a live malware determination.
+_HIGH_RISK_DEFANGED_PATTERNS = (
+    ("CREDENTIAL_CAPTURE_URL", r"bank[- ]check|login[- ]security|mail[- ]recovery", r"verify|credential[- ]capture|secure[- ]login"),
+    ("SUSPICIOUS_REMOTE_ACCESS_URL", r"remote[- ](?:support|access)", r"connect|session|control"),
+    ("FRAUDULENT_PAYMENT_URL", r"payment[- ](?:instruction|change|redirect)", r"transfer|redirect|update"),
+    ("SENSITIVE_DATA_EXFILTRATION_URL", r"external[- ]drop|data[- ]transfer", r"payroll[- ]upload|customer[- ]export|employee[- ]export"),
+    ("GIFTCARD_FRAUD_URL", r"gift[- ]?card[- ]request", r"redeem|claim"),
+    ("SUSPICIOUS_FILE_DOWNLOAD", r"unknown[- ]tool|file[- ]restore", r"cleanup[- ]download|run[- ]installer"),
+)
+FINDING_SEVERITIES.update({code: "HIGH" for code, _, _ in _HIGH_RISK_DEFANGED_PATTERNS})
+
+
+def _defanged_action_findings(parsed, host, obfuscated):
+    if not obfuscated:
+        return []
+    # Only inspect explicit host labels and path segments, not arbitrary
+    # query strings or email prose. Require both indicators on the same URL.
+    labels = host.split(".")
+    segments = [part.lower() for part in _decoded(parsed.path).split("/") if part]
+    out = []
+    for code, host_pattern, path_pattern in _HIGH_RISK_DEFANGED_PATTERNS:
+        if any(re.fullmatch(host_pattern, label, re.I) for label in labels) and any(
+            re.fullmatch(path_pattern, segment, re.I) for segment in segments
+        ):
+            item = _finding(code, "Defanged URL combines a sensitive-action hostname and matching path; blocked by outbound URL policy.", confirmed=True)
+            item["policy_confirmed"] = True
+            item["destination_verified"] = False
+            out.append(item)
+    return out
+
+
 def _inspect_single_url_impl(
     href: str,
     display_text: str = "",
@@ -366,8 +404,13 @@ def _inspect_single_url_impl(
 
     host = hostname.lower().rstrip(".")
     findings.extend(_advanced_findings(parsed, host))
-    if host.rsplit(".", 1)[-1] in {"invalid", "example", "test", "localhost", "local", "onion", "internal"} or "." not in host and ":" not in host:
-        findings.append(_finding("RESERVED_INVALID_DOMAIN", "URL uses a reserved or non-public hostname."))
+    findings.extend(_defanged_action_findings(
+        parsed, host, any(f["code"] == "OBFUSCATED_URL" for f in findings)
+    ))
+    if host.rsplit(".", 1)[-1] in {"invalid", "example", "test"}:
+        findings.append(_finding("RESERVED_INVALID_DOMAIN", "Reserved invalid public destination.", confirmed=True))
+    elif host.rsplit(".", 1)[-1] in {"localhost", "local", "onion", "internal"} or "." not in host and ":" not in host:
+        findings.append(_finding("NONPUBLIC_HOSTNAME", "Non-public hostname requires review."))
     if any(host == d or host.endswith("." + d) for d in ("example.com", "example.net", "example.org")):
         findings.append(_finding("RESERVED_EXAMPLE_DOMAIN", "URL uses a documentation-only example domain."))
     if re.search(r"\.(?:exe|msi|scr|bat|cmd|ps1|vbs|js|hta|apk|lnk|iso|dll)(?:$|/)", unquote(parsed.path), re.I):
@@ -401,6 +444,8 @@ def _inspect_single_url_impl(
     try:
         ipaddress.ip_address(hostname)
         is_ip_address = True
+        if any(ipaddress.ip_address(hostname) in ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")):
+            findings.append(_finding("DOCUMENTATION_IP", "Documentation IP is not a public destination.", confirmed=True))
         if not ipaddress.ip_address(hostname).is_global:
             findings.append(_finding("NONPUBLIC_IP", "URL points to a non-public or special-use IP address."))
     except ValueError:
@@ -417,7 +462,7 @@ def _inspect_single_url_impl(
         if not valid_hostname:
             findings.append(_finding(
                 "INVALID_HOSTNAME",
-                "A hyperlink contains a malformed hostname.",
+                "A hyperlink contains a malformed hostname.", confirmed=True,
             ))
 
         if is_internationalized:
@@ -579,7 +624,7 @@ def inspect_urls(html: str) -> list[dict]:
 
     Includes local threat intelligence checks; no live destination access.
     """
-    soup = BeautifulSoup((html or "")[:_MAX_BODY], "html.parser")
+    soup = _parse_document((html or "")[:_MAX_BODY])
     findings = _inspect_document(soup)
     if len(html or "") > _MAX_BODY:
         findings.append(_finding("URL_LIMIT_EXCEEDED", "Input truncated."))
@@ -628,51 +673,146 @@ def _url_key(value):
         host += ":" + str(port)
     return urlunsplit((p.scheme.lower(), host, p.path or "/", p.query, ""))
 
+
 def _local_snapshot():
-    root = Path(os.getenv("OMG_URL_THREAT_DIR", str(Path(__file__).resolve().parent / "data")))
+    root = Path(
+        os.getenv(
+            "OMG_URL_THREAT_DIR",
+            str(Path(__file__).resolve().parent / "data")
+        )
+    )
+
     try:
-        max_age = max(60, int(os.getenv("OMG_URL_THREAT_MAX_AGE_SECONDS", "86400")))
+        max_age = max(
+            60,
+            int(os.getenv(
+                "OMG_URL_THREAT_MAX_AGE_SECONDS", "86400"
+            ))
+        )
     except ValueError:
         max_age = 86400
+
+    _LOG.debug(
+        "OMG THREAT CONFIG: directory=%s | "
+        "max_age_seconds=%s | max_age_hours=%.2f",
+        root,
+        max_age,
+        max_age / 3600
+    )
+
     urls, domains = set(), set()
     fresh = True
+
     for name in _FEEDS:
         path = root / name
+
         try:
             stat = path.stat()
+
             if stat.st_size > 64 * 1024 * 1024:
                 raise ValueError("Feed too large")
-            stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+            stamp = (
+                stat.st_mtime_ns,
+                stat.st_size,
+                stat.st_ino
+            )
+
             with _LOCAL_LOCK:
                 cached = _LOCAL_CACHE.get(str(path))
+
                 if cached is None or cached[0] != stamp:
                     u, d = set(), set()
+
                     with path.open(encoding="utf-8-sig") as stream:
-                        for line in stream:
+                        rejected = accepted = 0
+                        for line_number, line in enumerate(stream, 1):
                             value = line.strip()
-                            if not value or value.startswith("#"):
+                            if not value or value.startswith(("#", "!")):
                                 continue
-                            if len(value) > _MAX_URL_LENGTH:
-                                raise ValueError("Oversized feed entry")
-                            if value.lower().startswith(("http://", "https://")):
-                                u.add(_url_key(value))
-                            elif name not in {"malicious_urls.txt", "phishing_urls.txt"}:
-                                d.add(_host_key(value))
-                            else:
-                                raise ValueError("Expected full URL")
-                    cached = (stamp, frozenset(u), frozenset(d))
-                    if len(_LOCAL_CACHE) >= 24: _LOCAL_CACHE.clear()
+                            try:
+                                if len(value) > _MAX_URL_LENGTH:
+                                    raise ValueError("Oversized feed entry")
+                                if value.lower().startswith(("http://", "https://")):
+                                    u.add(_url_key(value))
+                                elif name == "malicious_urls.txt" and value.startswith("host:"):
+                                    host = value[5:]
+                                    try:
+                                        d.add(str(ipaddress.ip_address(host)))
+                                    except ValueError:
+                                        d.add(_host_key(host))
+                                elif name == "malicious_urls.txt" and value.startswith("url-noscheme:"):
+                                    for scheme in ("http://", "https://"):
+                                        u.add(_url_key(scheme + value[13:]))
+                                elif name not in {"malicious_urls.txt", "phishing_urls.txt"}:
+                                    d.add(_host_key(value))
+                                else:
+                                    raise ValueError("Expected full URL")
+                                accepted += 1
+                            except (ValueError, UnicodeError, idna.IDNAError) as exc:
+                                rejected += 1
+                                if rejected <= 5:
+                                    _LOG.warning("Invalid feed entry: %s | Line: %d | Reason: %s", name, line_number, type(exc).__name__)
+                        if rejected:
+                            _LOG.warning("Feed %s: accepted=%d rejected=%d", name, accepted, rejected)
+                        if rejected and (not accepted or rejected / (accepted + rejected) > 0.05):
+                            raise ValueError("Excessive invalid feed entries")
+
+                    cached = (
+                        stamp,
+                        frozenset(u),
+                        frozenset(d)
+                    )
+
+                    if len(_LOCAL_CACHE) >= 24:
+                        _LOCAL_CACHE.clear()
+
                     _LOCAL_CACHE[str(path)] = cached
-            urls.update(cached[1]); domains.update(cached[2])
-            if name in _FEEDS[:3] and (time.time() - stat.st_mtime > max_age or not (cached[1] or cached[2])):
+
+            urls.update(cached[1])
+            domains.update(cached[2])
+
+            if name in _FEEDS[:3]:
+                age_seconds = time.time() - stat.st_mtime
+
+                if age_seconds > max_age:
+                    fresh = False
+
+                    _LOG.warning(
+                        "URL threat feed stale: %s | Age: %.2f hours",
+                        name,
+                        age_seconds / 3600
+                    )
+
+                elif not (cached[1] or cached[2]):
+                    fresh = False
+
+                    _LOG.warning(
+                        "URL threat feed empty: %s",
+                        name
+                    )
+
+        except (OSError, ValueError, UnicodeError, idna.IDNAError) as exc:
+
+            if name in _FEEDS[:3] or path.exists():
                 fresh = False
-        except (OSError, ValueError, UnicodeError, idna.IDNAError):
-            if name in _FEEDS[:3] or path.exists(): fresh = False
-            # Retain last successfully loaded positive matches on a failed refresh.
+
+                _LOG.warning(
+                    "URL threat feed unavailable: %s | Reason: %s",
+                    name,
+                    type(exc).__name__
+                )
+
+            # Retain previously loaded threat intelligence.
             with _LOCAL_LOCK:
                 cached = _LOCAL_CACHE.get(str(path))
-            if cached: urls.update(cached[1]); domains.update(cached[2])
+
+            if cached:
+                urls.update(cached[1])
+                domains.update(cached[2])
+
     return urls, domains, fresh
+
 
 def _inspect_reputation(candidates, findings):
     if not candidates: return "not_applicable"
@@ -686,8 +826,12 @@ def _inspect_reputation(candidates, findings):
             if not matched:
                 try: host = _host_key(host)
                 except (ValueError, idna.IDNAError): continue
-                labels = host.split(".")
-                matched = any(".".join(labels[i:]) in domains for i in range(len(labels)))
+                try:
+                    ipaddress.ip_address(host)
+                    matched = host in domains
+                except ValueError:
+                    labels = host.split(".")
+                    matched = any(".".join(labels[i:]) in domains for i in range(len(labels)))
             if matched:
                 item = _finding("KNOWN_MALICIOUS_URL", "Recognized browser security test endpoint (simulated threat)." if test else "Destination matches administrator-approved local threat or policy blocklist.", confirmed=True)
                 item["url_id"] = hashlib.sha256(url.encode("utf-8", errors="replace")).hexdigest()[:24]
@@ -704,7 +848,7 @@ def validate_urls(body: str = "", html: str = "", extra_urls: list[str] | None =
     """Bounded structural inspection and optional privacy-aware reputation lookup."""
     combined = "\n\n".join(x for x in (body, html) if x)
     truncated = len(combined) > _MAX_BODY
-    soup = BeautifulSoup(combined[:_MAX_BODY], "html.parser")
+    soup = _parse_document(combined[:_MAX_BODY])
 
     findings = _inspect_document(soup)
     candidates = _document_candidates(soup)
@@ -806,6 +950,9 @@ def validate_urls(body: str = "", html: str = "", extra_urls: list[str] | None =
     for value in candidates:
         findings.extend(_inspect_single_url(value))
     reputation_coverage = _inspect_reputation(candidates[:_MAX_URLS], findings)
+    from .dns_validator import inspect_dns
+    dns_findings, dns_coverage = inspect_dns(candidates)
+    findings.extend(dns_findings)
     if limited and reputation_coverage == "complete":
         reputation_coverage = "review_required"
 
@@ -813,11 +960,11 @@ def validate_urls(body: str = "", html: str = "", extra_urls: list[str] | None =
     # Do not penalize URL presence or double-count findings here.
     return {
         "findings": _dedupe(findings),
-        "url_count": len(candidates),
+        "url_count": len(candidates) + len({f.get("url_id") for f in findings if f["code"] == "DANGEROUS_URL_SCHEME" and f.get("url_id")}),
         "context_penalty": 0.0,
         "coverage": {
             "url_syntax_inspection": "partial" if limited else "complete",
-            "url_destination_inspection": "not_performed",
+            "url_destination_inspection": dns_coverage,
             "url_reputation": reputation_coverage,
         },
     }

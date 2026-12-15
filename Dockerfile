@@ -14,7 +14,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     OMG_CLAMAV_PORT=3310 \
     OMG_CLAMAV_TIMEOUT=30 \
     OMG_REQUIRE_CLAMAV=true \
-    OMG_REQUIRE_ML=true \
+    OMG_REQUIRE_ML=false \
     OMG_ENABLE_ML=true \
     OMG_MODEL_PATH=/app/Content/models/email_classifier.joblib \
     OMG_RULES_PATH=/app/Content/data/omg_rules.json
@@ -106,6 +106,3 @@ VOLUME ["/var/lib/clamav"]
 EXPOSE 80
 HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 CMD curl -fsS http://127.0.0.1/health || exit 1
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/omg-entrypoint"]
-
-
-

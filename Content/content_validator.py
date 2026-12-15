@@ -10,6 +10,7 @@ from .html_inspection import inspect_html_content
 from .classifier import classify_email
 from .fraud_detection import SCAM_CATEGORIES, inspect_fraud_patterns
 from .config import settings
+from .compound_fraud import inspect_compound_fraud
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +52,8 @@ def validate_content(subject: str, body: str = "", html: str = "") -> dict:
     coverage = {"runtime_text_rules": "complete", "html_inspection": "complete", "ml_classifier": "disabled_optional"}
     for name, fn in (("runtime_text_rules",lambda: inspect_patterns(subject,combined)),
                      ("html_inspection",lambda: inspect_html_content(subject,html or body)),
-                     ("fraud_pattern_detection",lambda: inspect_fraud_patterns(subject,body,html))):
+                     ("fraud_pattern_detection",lambda: inspect_fraud_patterns(subject,body,html)),
+                     ("compound_fraud_detection",lambda: inspect_compound_fraud(subject,body,html))):
         try:
             result = fn()
             if not isinstance(result,list):raise TypeError("Invalid inspection response")
@@ -71,6 +73,43 @@ def validate_content(subject: str, body: str = "", html: str = "") -> dict:
         coverage["contextual_text_rules"] = "failed"
         findings.append({"code": "CONTEXTUAL_TEXT_RULES_FAILED", "category": "INSPECTION_FAILURE",
                          "severity": "CRITICAL", "message": f"Contextual inspection failed ({type(exc).__name__})"})
+
+    # The message's own text already instructs the recipient to verify a
+    # payment/account change independently via a previously known channel
+    # (VERIFICATION_REQUEST_REVIEW). A genuine attacker never coaches the
+    # recipient to call a number they already trust, since that would expose
+    # the deception, so demote the overlapping payment-redirection findings
+    # to unconfirmed review items instead of an automatic hard block.
+    #
+    # Guard: skip this downgrade when the message also shows secrecy or
+    # call-avoidance language ("keep this confidential", "unavailable for a
+    # call", "confirm by replying"). Those counter-signals mean any "verify"
+    # wording is a fake self-verification loop back to the attacker, not a
+    # genuine instruction to check an independent, already-known channel.
+    _secrecy_or_evasion = bool(re.search(
+        r"\b(?:keep this (?:confidential|between us|private)|do not (?:tell|mention|inform)|"
+        r"don.t (?:tell|mention|inform)|without informing|discreetly)\b"
+        r"|\b(?:unavailable|unable|cannot|can.t)\b.{0,15}\b(?:take|answer)\b.{0,10}\bcalls?\b"
+        r"|\b(?:unavailable|unable|cannot|can.t)\b.{0,15}\bcall\b"
+        r"|\bconfirm\b.{0,20}\bby\s+repl(?:y|ying)\b|\breply\s+to\s+confirm\b",
+        combined, re.IGNORECASE,
+    ))
+    if not _secrecy_or_evasion and any(item.get("code") == "VERIFICATION_REQUEST_REVIEW" for item in findings):
+        _PAYMENT_REDIRECTION_CODES = {
+            "PAYMENT_REDIRECTION", "INVOICE_PAYMENT_FRAUD",
+            "BUSINESS_EMAIL_COMPROMISE", "VENDOR_IMPERSONATION", "PAYMENT_DIVERSION",
+        }
+        for item in findings:
+            if item.get("code") in _PAYMENT_REDIRECTION_CODES and item.get("confirmed") is True:
+                item["confirmed"] = False
+                item["confidence"] = min(float(item.get("confidence", 0.9) or 0.9), 0.5)
+                item["message"] = (
+                    str(item.get("message", ""))
+                    + " The message itself asks the recipient to verify this change "
+                    "independently via a previously known contact, which reduces "
+                    "confidence that this is a confirmed live attack."
+                )
+
     if settings.ENABLE_EXPERIMENTAL_TFIDF:
         # Small synthetic catalogue: review-only evidence, never automatic block.
         try:

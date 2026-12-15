@@ -35,9 +35,9 @@ else:
     if tesseract_command:
         pytesseract.pytesseract.tesseract_cmd = tesseract_command
 
-EXT_TEXT = {'.txt', '.csv', '.json'}
+EXT_TEXT = {'.txt', '.csv', '.json', '.log'}
 EXT_PDF = {'.pdf'}
-EXT_IMAGE = {'.png', '.jpg', '.jpeg', '.gif'}
+EXT_IMAGE = {'.png', '.jpg', '.jpeg', '.gif', '.tiff', '.bmp'}
 EXT_OFFICE = {'.docx', '.xlsx', '.pptx'}
 EXT_ZIP = {'.zip'}
 
@@ -284,6 +284,9 @@ def _walk_payload(filename: str, data: bytes, state: ExtractState, depth: int = 
             state.append(data.decode('utf-8-sig'))
         except UnicodeError as exc:
             raise ContentError('CONTENT_DECODE_FAILED', 'Text file must be valid UTF-8') from exc
+    elif ext in {'.html', ' .eml'.strip(), ' .rtf'.strip(), ' .xml'.strip()}:
+        from .extra_formats import extract_passive
+        state.append(extract_passive(ext, data))
     elif ext in EXT_PDF:
         _pdf(data, state)
     elif ext in EXT_IMAGE:
@@ -352,11 +355,28 @@ def inspect_content(filename: str, data: bytes, policy: ContentPolicy | None = N
                     findings.append({'code': code, 'reason': reason + ' found in attachment content' + suffix,
                                      'occurrences': min(len(matches), 5), 'source': source})
             for issue in inspect_contextual_risks('', source_text):
-                entry = {'code': issue['code'], 'reason': issue['message'] + suffix, 'source': source,
-                         'severity': issue['severity']}
-                if issue['severity'] == 'MINOR':
+                severity = str(issue.get('severity', 'HIGH')).upper()
+                code = issue['code']
+                entry = {
+                    'code': code,
+                    'reason': issue['message'] + suffix,
+                    'source': source,
+                    'severity': severity,
+                }
+
+                confirmed = issue.get('confirmed') is True
+                advisory_codes = {'PROMOTIONAL_DISCOUNT_SPAM', 'BANK_DETAILS_CHANGE_REVIEW'}
+                is_advisory = (
+                    not confirmed
+                    and (
+                        severity == 'MINOR'
+                        or (severity in {'LOW', 'MEDIUM'} and code in advisory_codes)
+                    )
+                )
+
+                if is_advisory:
                     advisories.append(entry)
-                elif not any(x['code'] == issue['code'] for x in findings):
+                elif not any(x['code'] == code for x in findings):
                     findings.append(entry)
             # Attachment-embedded URLs are inspected with the same structural
             # and context checks as links in the email body. No live browsing.
@@ -366,12 +386,18 @@ def inspect_content(filename: str, data: bytes, policy: ContentPolicy | None = N
                 'ACCOUNT_UPDATE_LINK_REVIEW', 'PAYMENT_UPDATE_LINK_REVIEW',
             }
             for issue in validate_urls(source_text).get('findings', []):
-                minor = issue.get('severity') == 'MINOR' or issue['code'] in attachment_url_warnings
+                severity = str(issue.get('severity', 'HIGH')).upper()
+                minor = (
+                    severity in {'INFO', 'LOW', 'MINOR', 'MEDIUM'}
+                    and issue.get('category') != 'INSPECTION_FAILURE'
+                    and issue['code'] not in {'URL_REPUTATION_UNVERIFIED', 'URL_LIMIT_EXCEEDED'}
+                )
                 entry = {
                     'code': 'ATTACHMENT_' + issue['code'],
                     'reason': issue['message'] + suffix,
                     'source': source,
-                    'severity': 'MINOR' if minor else 'HIGH',
+                    'severity': severity,
+                    'confirmed': issue.get('confirmed') is True,
                 }
                 (advisories if minor else findings).append(entry)
             if policy.lure_rules_enabled:

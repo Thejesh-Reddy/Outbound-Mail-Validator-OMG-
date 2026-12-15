@@ -9,7 +9,8 @@ import re
 from bs4 import BeautifulSoup
 from Content.context_analysis import (
     split_sentences,
-    is_negated_action
+    is_negated_action,
+    is_phishing_example_context,
 )
 URL_ONLY_FINDINGS = frozenset({
     "SHORTENED_URL",
@@ -21,6 +22,16 @@ URL_ONLY_FINDINGS = frozenset({
     "DANGEROUS_URL_SCHEME",
     "SUSPICIOUS_DOWNLOAD_LINK",
     "TRACKING_BEACON_URL",
+})
+
+# Evidence of actual attacker tradecraft present in the literal message
+# (character obfuscation, hidden text). These stay confirmed even inside an
+# apparent security-awareness notice, since legitimate training content does
+# not need to contain real evasion artifacts.
+_ALWAYS_HARD_CODES = frozenset({
+    "DELIBERATE_TEXT_OBFUSCATION",
+    "INVISIBLE_CHARACTER_EVASION",
+    "SEPARATED_SECURITY_WORD_EVASION",
 })
 
 SCAM_CATEGORIES = [
@@ -219,7 +230,8 @@ def _detect_emotional_financial_solicitation(text: str) -> list[dict]:
             r"contribute some money|"
             r"arrange (?:some )?(?:money|funds)|"
             r"provide financial help|"
-            r"donate (?:some )?money"
+            r"donate (?:some )?money|"
+            r"(?:send|transfer|wire)\s+(?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*\d[\d,]*"
             r")\b"
         ),
 
@@ -390,7 +402,7 @@ def _inspect_original(
     security_awareness_context = (
         awareness
         and (preventive_context or conditional_context)
-    )
+    ) or is_phishing_example_context(t)
 
     # =====================================================
     # FINDINGS INITIALIZATION
@@ -420,6 +432,16 @@ def _inspect_original(
         # Temporary diagnostic logging.
         # Remove after completing false-positive testing.
         pass  # Removed synchronous diagnostic output.
+
+        if security_awareness_context and code not in _ALWAYS_HARD_CODES:
+            confirmed = False
+            confidence = min(confidence, 0.4)
+            message = (
+                message + " This phrase was detected inside an apparent "
+                "security-awareness/alert message quoting the lure as an "
+                "example rather than soliciting the recipient directly; "
+                "verify sender intent before treating it as a confirmed threat."
+            )
 
         findings.append({
             "code": code,
@@ -462,6 +484,31 @@ def _inspect_original(
     # Contextual advance-fee and credential solicitation regression rules.
     # Match related indicators, not isolated words or claims of legitimacy.
     fraud_context = t
+    # Shared "unsolicited account/benefit/order event" vocabulary: reward,
+    # refund, subscription, invoice, parcel, order-adjustment, store-credit,
+    # payout, etc. Used both as a strong confirmed finding when paired with a
+    # fee/credential gate, and on its own as a lower-confidence review flag
+    # below, so these notice types are never silently treated as SAFE.
+    _unsolicited_notice_pattern = (
+        r"\b(?:you\s+have\s+been\s+selected|has\s+been\s+selected|selected\s+(?:to\s+receive|for|in\s+our)|"
+        r"credited\s+with|has\s+been\s+(?:reserved|added|approved|held)|is\s+waiting|is\s+pending|"
+        r"is\s+ready|is\s+due|is\s+expiring|is\s+available|awaiting|"
+        r"complimentary|gift\s*card|bonus\s+points|loyalty\s+points|cashback|mystery\s+box|"
+        r"\bprize\b|lucky\s+draw|promotional\s+draw|entered\s+into\s+a\s+draw|eligible\s+for|\brefund\b|rebate|"
+        r"benefit\s+(?:credit|payment)|\bparcel\b|\bshipment\b|\bpackage\b|customs|clearance|"
+        r"\binvoice\b|subscription|membership|renewal|scholarship|loan\s+(?:pre[- ]?approval|sanction)|"
+        r"\bcertificate\b|\baudit\b|appointment|deposit\s+(?:is\s+)?required|\bbooking\b|"
+        r"\bvoucher\b|\bpledge\b|donation\s+account|relief\s+(?:payment|assistance|grant)|"
+        r"humanitarian\s+assistance|donor\s+appreciation|assistance\s+(?:payment|transfer)|"
+        r"points?\s+balance|frequent\s+flyer|baggage\s+(?:has\s+been\s+)?held|"
+        r"compensation\s+claim|revaluation|training\s+seat|"
+        r"(?:store|account)\s+credit|credit\s+(?:balance|has\s+been\s+(?:applied|added))|"
+        r"\bpayout\b|(?:earnings?|funds?|amount)\s+(?:is|are|will\s+be)?\s*(?:ready\s+to\s+be\s+)?paid\s*out|"
+        r"return\s+request|(?:order|price|billing)\s+(?:adjustment|correction)|"
+        r"correction\s+to\s+the\s+price|price\s+(?:has\s+been\s+|was\s+)?(?:corrected|adjusted|changed)|"
+        r"billing\s+amount|bill(?:ing)?\s+amount\s+(?:is\s+)?ready|"
+        r"outstanding\s+invoice)\b"
+    )
     pay_request = r"\b(?:pay|transfer|deposit|send|payment is required|payment required|fee is required)\b"
     contextual_rules = (
         ("SURVEY_REWARD_ADVANCE_FEE", "MEDIUM", 0.92,
@@ -469,22 +516,72 @@ def _inspect_original(
          (r"\b(?:survey|questionnaire|feedback)\b", r"\b(?:gift|reward|prize|voucher)\b", r"\b(?:processing|activation|release|registration)\s+(?:fee|payment|charge)\b", pay_request)),
         ("REMOTE_JOB_ADVANCE_FEE", "MEDIUM", 0.94,
          "Employment opportunity requests an upfront fee.",
-         (r"\b(?:work[ -]+from[ -]+home|remote job|employment|job|position)\b", r"\b(?:earn|income|salary|no experience)\b", r"\b(?:onboarding|joining|registration|training|recruitment)\s+(?:fee|payment|deposit)\b", pay_request)),
+         (r"\b(?:work[ -]+from[ -]+home|from\s+home|remote\s+\w+|employment|job|position|vacanc(?:y|ies)|"
+          r"recruiting|recruitment|hiring|candidate|applicant|shortlisted|interview|openings?|roles?|"
+          r"operators?|assistants?|assignment|training\s+programme|placement)\b",
+          r"\b(?:earn|income|salary|no\s+(?:prior\s+)?experience|weekly\s+payments?|flexible\s+hours?|"
+          r"reimbursement|commission)\b",
+          r"\b(?:onboarding|joining|registration|training|recruitment|document\s+verification|"
+          r"visa\s+(?:file\s+opening|processing)|placement\s+processing|verification|interview)\s+"
+          r"(?:fee|payment|deposit|amount|charge)\b",
+          pay_request)),
         ("CHAIN_REFERRAL_PAYMENT_SCAM", "MEDIUM", 0.93,
          "Forwarding or referral reward requires payment.",
          (r"\b(?:forward|share|circulate|send)\b", r"\b(?:contacts|friends|people|recipients)\b", r"\b(?:reward|referral|commission|bonus)\b", r"\b(?:activation|registration|processing|joining)\s+(?:fee|payment|charge)\b", pay_request)),
         ("PARCEL_REDELIVERY_FEE_SCAM", "MEDIUM", 0.90,
          "Parcel redelivery notice requests payment under delivery pressure.",
          (r"\b(?:parcel|package|shipment|delivery|courier)\b", r"\b(?:redelivery|re-delivery|delivery attempt|failed delivery|return to sender)\b", r"\b(?:handling|redelivery|delivery|customs|processing)\s+(?:fee|payment|charge)\b", pay_request, r"\b(?:today|urgent|immediately|avoid|return to sender|deadline)\b")),
-        ("RISK_FREE_INVESTMENT_SCAM", "MEDIUM", 0.95,
-         "Investment promises unrealistic risk-free returns and requests funding.",
-         (r"\b(?:investment|invest|trading|forex|crypto)\b", r"\b(?:high returns|guaranteed returns|guaranteed profits|double your money)\b", r"\b(?:no risk|risk[ -]free|zero risk|without risk)\b", r"\b(?:deposit|transfer|pay|send)\b")),
+        ("RISK_FREE_INVESTMENT_SCAM", "HIGH", 0.95,
+         "Investment promises unrealistic risk-free or guaranteed returns and requests funding.",
+         (r"\b(?:investment|invest|trading|forex|crypto)\b",
+          r"\b(?:high|fixed|guaranteed|assured|unusually\s+high)\s+(?:monthly\s+|annual\s+|weekly\s+|daily\s+)?returns?\b|"
+          r"\bguaranteed\s+(?:profits?|income)\b|\bdouble\s+your\s+money\b|"
+          r"\breturns?\s+(?:significantly\s+)?above\s+(?:standard|market|average|normal)\b",
+          r"\b(?:no|zero|without)\s+(?:investment\s+|financial\s+)?risk\b|\brisk[- ]free\b|"
+          r"\bprincipal\s+(?:is\s+)?(?:protected|guaranteed|secure[d]?)\b|"
+          r"\bcapital\s+(?:is\s+)?(?:protected|guaranteed)\b|\bguaranteed\s+principal\b",
+          pay_request)),
+        ("UNSOLICITED_BENEFIT_ADVANCE_FEE", "MEDIUM", 0.9,
+         "An unsolicited benefit, refund or account notice is conditional on a fee, deposit or credential disclosure.",
+         (_unsolicited_notice_pattern,
+          r"\bpay(?:ment|able)?\b.{0,80}\b(?:fee|charge|charges|deposit|customs|clearance|insurance|"
+          r"protection|handling|redemption|processing|courier|registration|membership|activation|"
+          r"confirmation|release|settlement|administration)\b|"
+          r"\b(?:handling|redemption|processing|courier|registration|membership|activation|"
+          r"confirmation|release|settlement|administration|application\s+processing|file[- ]opening|"
+          r"certificate|review|verification|donor\s+registration|transfer)\s+(?:fee|charge|charges|payment)\b|"
+          r"\b(?:provide|send|share|enter|reply\s+with|email)\b.{0,80}\b(?:bank\s+(?:details|account|login)|"
+          r"(?:banking|account)\s+password|card\s+pin|\bpin\b|\botp\b|card\s+(?:number|details)|"
+          r"identity\s+(?:number|card))\b")),
     )
     clauses = [c.strip() for c in re.split(r"[.!?;]+\s*", fraud_context) if c.strip()]
-    contexts = clauses + [a + " " + b for a, b in zip(clauses, clauses[1:])]
+    # Check single clauses plus runs of 2-3 adjacent clauses: naturally written
+    # scam emails often spread the required signals (e.g. the investment
+    # pitch, the risk-free claim and the deposit request) across consecutive
+    # sentences rather than packing them into one or two.
+    contexts = (
+        clauses
+        + [a + " " + b for a, b in zip(clauses, clauses[1:])]
+        + [a + " " + b + " " + c for a, b, c in zip(clauses, clauses[1:], clauses[2:])]
+    )
     for code, severity, confidence, message, patterns in contextual_rules:
         if any(all(_has(pattern, context) for pattern in patterns) for context in contexts):
             add(code, severity, message, confirmed=True, confidence=confidence)
+
+    # Policy floor: an unsolicited account/benefit/order/refund notice should
+    # never be reported as fully SAFE, even without a fee or credential gate,
+    # since this template genre is the basis of most real-world phishing.
+    # Only applies when the stronger, fee-gated version above did not already
+    # fire for the same evidence.
+    if ("UNSOLICITED_BENEFIT_ADVANCE_FEE" not in seen
+            and _has(_unsolicited_notice_pattern, fraud_context)
+            and _has(r"\b(?:account|billing|invoice|subscription|refund|payout|reward|prize|order|parcel|membership|loan|voucher|cashback)\b", fraud_context)
+            and _has(r"\b(?:unexpected|unrequested|unsolicited|unfamiliar sender|unknown sender|you have been selected|claim|redeem|credited with|eligible for)\b", fraud_context)):
+        add("UNSOLICITED_ACCOUNT_OR_ORDER_NOTICE", "HIGH",
+            "This message reports an account, billing, subscription, order, refund or "
+            "payout event that the recipient did not request in this thread. Review the "
+            "sender and any linked page independently before relying on it.",
+            confirmed=False, confidence=0.5)
 
     # Require the disclosure verb to precede the sensitive object in a clause.
     disclosure_request = r"\b(?:send|share|provide|submit|reply\s+with|disclose|email|forward)\s+(?:us\s+|me\s+|your\s+|the\s+|full\s+|complete\s+|all\s+|of\s+){0,6}"
@@ -546,8 +643,15 @@ def _inspect_original(
 
     # 5) Credential/account takeover and MFA theft.
     credentials = _has(r"\b(?:password|login credentials?|username|otp|one[- ]time (?:password|code)|verification code|mfa code|2fa code|authentication code)\b", t)
-    credential_action = _has(r"\b(?:submit|enter|provide|share|send|reply with|verify|confirm)\b", t)
-    account_pressure = _has(r"\b(?:account|mailbox|profile|online banking|wallet)\b.{0,80}\b(?:suspend|lock|disable|close|restrict|expire|verify)\b|\b(?:suspend|lock|disable|close)\b.{0,60}\baccount\b", t)
+    credential_action = _has(r"\b(?:submit|enter|provide|share|send|reply with|verify|confirm|sign in|log[- ]?in)\b", t)
+    account_pressure = _has(
+        r"\b(?:account|mailbox|profile|online banking|wallet)\b.{0,80}"
+        r"\b(?:suspend(?:ed|ing|s)?|lock(?:ed|ing|s)?|disabl(?:ed|ing|e)|"
+        r"clos(?:ed|ing|e)|restrict(?:ed|ing|s)?|expir(?:ed|ing|es|y)?|verif(?:y|ied|ying))\b"
+        r"|\b(?:suspend(?:ed|ing|s)?|lock(?:ed|ing|s)?|disabl(?:ed|ing|e)|clos(?:ed|ing|e))\b"
+        r".{0,60}\baccount\b",
+        t,
+    )
     
     direct_credential_request = (
         _has_direct_credential_request(t)
@@ -592,6 +696,95 @@ def _inspect_original(
     if account_pressure and (urgency or _has(r"\b(?:verify|confirm|update)\b", t)) and _has(r"\b(?:click|link|login|sign in|password|credentials?)\b", t):
         add("ACCOUNT_SUSPENSION_PHISHING", "HIGH", "An account suspension or verification threat is used to drive a login or link action.")
 
+    # 5b) KYC/verification notices that ask the recipient to sign in with
+    # banking credentials, a card PIN or an OTP. "sign in using your
+    # password/PIN/OTP" is a common bank-KYC phishing phrasing distinct from
+    # the disclosure-verb patterns above.
+    kyc_context = _has(r"\bkyc\b|\bknow\s+your\s+customer\b", t)
+    kyc_credential_ask = _has(
+        r"\b(?:sign\s*in|log\s*in|login)\b.{0,100}\b(?:customer\s*id|user\s*id|password|card\s*pin|\botp\b)\b",
+        t,
+    )
+    if kyc_context and kyc_credential_ask:
+        add("BANK_KYC_CREDENTIAL_PHISHING", "CRITICAL",
+            "A KYC update notice requests banking sign-in credentials, a card PIN or an OTP.",
+            confirmed=True, confidence=0.97)
+
+    # 5c) Requests to upload or send a government identity or address-proof
+    # document through an email-driven form/page/portal. Legitimate
+    # organisations verify identity through their own established, signed-in
+    # channels, not by collecting ID documents via an email reply or link.
+    gov_id_request = _has(
+        r"\b(?:upload|send|provide|submit|share|email)\b.{0,80}\b(?:government\s+(?:id|identity)"
+        r"(?:\s+document)?|passport(?:\s+(?:number|copy))?|national\s+id|aadhaar|aadhar|"
+        r"pan\s+(?:card|number)|driving\s+licen[cs]e|identity\s+(?:document|card|proof)|"
+        r"address\s+proof)\b",
+        t,
+    )
+    if gov_id_request:
+        add("GOVERNMENT_ID_DOCUMENT_REQUEST", "HIGH",
+            "The message asks the recipient to upload or send a government identity or "
+            "address-proof document through an email-driven form, rather than the "
+            "organisation's own verified portal.",
+            confirmed=True, confidence=0.9)
+
+    # 5d) Unsolicited credit card / loan upgrade offer gated behind a fee.
+    card_offer = _has(
+        r"\b(?:qualify for|pre[- ]?approved|upgrad(?:ed?|e))\b.{0,60}\b(?:credit card|loan|credit limit)\b",
+        t,
+    )
+    card_fee = _has(r"\b(?:joining|annual|application|processing|activation)\s+fee\b", t)
+    if card_offer and card_fee:
+        add("UNSOLICITED_CARD_OFFER_FEE", "HIGH",
+            "An unsolicited credit card or loan upgrade offer requires a joining, "
+            "annual or application fee.",
+            confirmed=True, confidence=0.85)
+
+    # 5e) Policy scope: this deployment's legitimate outbound traffic is
+    # package/order/delivery correspondence. Generic account-security, login,
+    # mailbox-storage or privacy-consent notice templates are not expected
+    # business correspondence for this service, regardless of how carefully
+    # they are worded, and are restricted by policy. Matched on the general
+    # concept (synonym groups) rather than one literal phrasing, so realistic
+    # paraphrases of the same notice type are still caught.
+    mailbox_storage_notice = _has(
+        r"\b(?:mailbox|inbox|storage)\b.{0,40}\b(?:almost\s+full|nearly\s+full|"
+        r"approaching\s+(?:its\s+)?(?:limit|capacity)|running\s+out\s+of\s+(?:space|storage))\b|"
+        r"\bstorage\s+(?:limit|quota|capacity)\b",
+        t,
+    )
+    login_alert_notice = _has(
+        r"\b(?:new|unusual|unrecognized|unrecognised|unfamiliar|suspicious)\b.{0,20}"
+        r"\b(?:sign[- ]?in|log[- ]?in|device|access)\b|"
+        r"\bsign[- ]?in\b.{0,40}\b(?:detected|alert|from an? (?:new|unfamiliar) device)\b",
+        t,
+    )
+    session_portal_notice = _has(
+        r"\bsession\b.{0,40}\b(?:expired|timed\s+out|ended|could\s+not\s+be\s+restored|"
+        r"needs?\s+to\s+be\s+restored)\b|"
+        r"\bsign\s+in\s+again\b.{0,60}\b(?:portal|account)\b",
+        t,
+    )
+    privacy_consent_notice = _has(
+        r"\bprivacy\b.{0,30}\b(?:consent|preferences|policy)\b|"
+        r"\b(?:data|communication|marketing)\s+preferences\b|"
+        r"\bconsent\b.{0,30}\b(?:review|update|preferences)\b",
+        t,
+    )
+    out_of_scope_account_notice = (
+        mailbox_storage_notice
+        or login_alert_notice
+        or session_portal_notice
+        or privacy_consent_notice
+    )
+    if out_of_scope_account_notice:
+        add("NON_DELIVERY_ACCOUNT_NOTICE", "HIGH",
+            "This message is a generic account, login, mailbox-storage or privacy-consent "
+            "notice unrelated to package delivery or order communications. This type of "
+            "template falls outside this service's expected business correspondence and "
+            "is restricted by policy.",
+            confirmed=True, confidence=0.9)
+
     # 6) Invoice / supplier / executive impersonation and payment redirection.
     payment = _has(r"\b(?:invoice|payment|wire transfer|bank transfer|remittance|purchase order|vendor payment|supplier payment)\b", t)
     changed_bank = _has(r"\b(?:new|updated|changed|revised|replacement)\b.{0,70}\b(?:bank|account|payment)\b.{0,50}\b(?:details|information|instructions|number)\b|\b(?:bank|account|payment)\b.{0,60}\b(?:details|information)\b.{0,40}\b(?:changed|updated|new)\b", t)
@@ -601,7 +794,7 @@ def _inspect_original(
         add("INVOICE_PAYMENT_FRAUD", "HIGH", "An invoice or payment workflow contains changed banking instructions.")
         add("BUSINESS_EMAIL_COMPROMISE", "HIGH", "The message exhibits a supplier or business-payment redirection pattern.")
     executive = _has(r"\b(?:ceo|chief executive|managing director|finance director|cfo|company director)\b", t)
-    secrecy = _has(r"\b(?:keep this confidential|do not tell|don't tell|secret|discreetly|without informing)\b", t)
+    secrecy = _has(r"\b(?:keep this confidential|do not tell|don't tell|do not mention|don't mention|secret|discreetly|without informing)\b", t)
     if executive and payment_action and (urgency or secrecy):
         add("CEO_IMPERSONATION", "HIGH", "An executive identity is invoked to pressure an urgent or secret payment.")
         add("BUSINESS_EMAIL_COMPROMISE", "HIGH", "The message resembles executive impersonation or business-email-compromise fraud.")
@@ -622,7 +815,14 @@ def _inspect_original(
 
     # 9) Investment / crypto scams.
     investment = _has(r"\b(?:investment|invest|crypto(?:currency)?|bitcoin|ethereum|trading platform|forex)\b", t)
-    guaranteed_returns = _has(r"\b(?:guaranteed|risk[- ]free|no risk)\b.{0,80}\b(?:profit|returns?|income|earnings?)\b|\b(?:profit|returns?|income)\b.{0,50}\bguaranteed\b", t)
+    guaranteed_returns = _has(
+        r"\b(?:guaranteed|risk[- ]free|no risk)\b.{0,80}\b(?:profit|returns?|income|earnings?)\b|"
+        r"\b(?:profit|returns?|income)\b.{0,50}\bguaranteed\b|"
+        r"\bdouble\s+your\s+(?:money|crypto(?:currency)?|investment|bitcoin|ethereum|funds)\b|"
+        r"\b(?:return|pay|sends?\s+back)\b.{0,40}\btwice\s+the\s+amount\b|"
+        r"\btwice\s+the\s+amount\b.{0,40}\bwithin\b",
+        t,
+    )
     if investment and guaranteed_returns and (urgency or _has(r"\b(?:deposit|send|transfer|wallet address|connect wallet)\b", t)):
         add("INVESTMENT_SCAM", "CRITICAL", "An investment offer promises guaranteed returns and pressures the recipient to act or transfer funds.")
         if _has(r"\b(?:crypto|bitcoin|ethereum|wallet)\b", t):
@@ -637,6 +837,23 @@ def _inspect_original(
         add("EXTORTION_SCAM", "CRITICAL", "The message threatens exposure or harm unless money is paid.")
         if intimate:
             add("SEXTORTION_SCAM", "CRITICAL", "The extortion threat involves intimate images or sexual material.")
+
+    # 10b) Money request paired with phone-verification evasion. Blocking the
+    # one easy way to confirm the sender's real identity (a phone call) while
+    # asking for a specific amount is a hallmark of compromised-account and
+    # "stranded traveller" impersonation fraud.
+    verification_evasion = _has(
+        r"\bdo\s*not\s+call\b|\bdon.t\s+call\b"
+        r"|\b(?:unavailable|unable|cannot|can.t)\b.{0,15}\b(?:answer|take)\b.{0,10}\b(?:phone|calls?|number)\b"
+        r"|\b(?:unavailable|unable|cannot|can.t)\b.{0,15}\bcall\b"
+        r"|\bcan.t\s+talk\s+right\s+now\b|\bavoid\s+calling\b", t)
+    money_request_amount = _has(
+        r"\b(?:send|transfer|wire)\b.{0,40}(?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*\d", t)
+    if verification_evasion and money_request_amount:
+        add("ACCOUNT_COMPROMISE_MONEY_REQUEST", "HIGH",
+            "A money request discourages phone verification of the sender's identity, "
+            "a classic compromised-account or impersonation fraud pattern.",
+            confirmed=True, confidence=0.9)
 
     # 11) Subscription renewal / tech-support lures.
     subscription = _has(r"\b(?:subscription|membership|renewal|billing plan)\b", t)
@@ -664,10 +881,10 @@ def _inspect_original(
         add("ROMANCE_SCAM", "CRITICAL", "A relationship or romantic pretext is combined with an emergency story and a request for money or gift cards.")
         add("ADVANCE_FEE_SCAM", "HIGH", "Payment is requested to resolve a claimed personal emergency.")
 
-    gift_payment = _has(r"\b(?:buy|purchase|send|pay with|pay using)\b.{0,70}\b(?:gift cards?|itunes cards?|google play cards?|steam cards?)\b", t)
-    gift_code = _has(r"\b(?:send|share|read|provide|reveal)\b.{0,60}\b(?:gift card|redemption)\s*(?:code|number)s?\b", t)
+    gift_payment = _has(r"\b(?:buy|purchase|send|pay with|pay using)\b.{0,70}\b(?:gift cards?|itunes cards?|google play cards?|steam cards?|(?:e[- ]?|digital\s+)?vouchers?|prepaid cards?)\b", t)
+    gift_code = _has(r"\b(?:send|share|read|provide|reveal|email|forward|text)\b.{0,60}\b(?:gift card|redemption|voucher)\s*(?:code|number)s?\b", t)
     gift_payment_method = _has(r"\b(?:pay with|pay using)\b.{0,70}\bgift cards?\b", t)
-    if gift_code or (gift_payment_method and (urgency or secrecy)) or (gift_payment and executive and secrecy):
+    if gift_code or (gift_payment_method and (urgency or secrecy)) or (gift_payment and executive and secrecy) or (gift_payment and secrecy):
         add("GIFT_CARD_SCAM", "HIGH", "The recipient is instructed to pay with gift cards or disclose redemption codes.")
         if urgency or secrecy:
             add("FINANCIAL_FRAUD", "HIGH", "Gift-card payment instructions are paired with pressure or secrecy.")
@@ -1603,8 +1820,12 @@ def _inspect_original(
 
     # If the content shows a suspicious request for sensitive data but not enough
     # evidence for a named pretext, preserve it as a high-severity review finding.
+    # Unconfirmed/lower-confidence like its sibling fallback registrations above,
+    # since this generic catch-all has not matched a specific named scam pretext.
     if sensitive_request and (urgency or _has(r"\b(?:prize|refund|loan|account|verification|winner)\b", t)):
-        add("PERSONAL_INFORMATION_HARVESTING", "HIGH", "The message requests personal or financial data in a pressured or suspicious context.")
+        add("PERSONAL_INFORMATION_HARVESTING", "HIGH",
+            "The message requests personal or financial data in a pressured or suspicious context.",
+            confirmed=False, confidence=0.45)
 
 
 

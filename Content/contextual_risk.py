@@ -882,7 +882,9 @@ def _inspect_original(
 
     for clause in re.split(r"[.!?;]\s+|[!?;]$", text):
         clause = clause.strip().rstrip(".")
-        if denial_pattern.fullmatch(clause):
+        if denial_pattern.fullmatch(clause) or re.fullmatch(
+            r"(?:please\s+)?(?:do not|don't|never|must not|should not)\s+(?:transfer|send|wire|pay|release)\b[^.!?;]{0,100}\bwithout\s+(?:prior\s+)?(?:approval|authorization|verification)", clause, re.I
+        ):
             continue
 
         for expression in bypass_patterns:
@@ -1584,9 +1586,9 @@ def _inspect_original(
 
         r"|\blogin\s+(?:from|attempt|alert)\b|\bunusual\s+(?:login|sign-in)\b"
 
-        r"|\b(?:has\s+shared|shared)\b.{0,30}\b(?:file|document)\b"
+        r"|\b(?:unexpected|unfamiliar)\s+(?:shared\s+)?(?:file|document)\b"
 
-        r"|\b(?:file|document)\b.{0,20}\bshared\b"
+        
 
         r"|\brequires?\s+(?:account\s+)?verification\b|\bverification\s+required\b"
 
@@ -1604,7 +1606,7 @@ def _inspect_original(
 
         r"|\brevised\s+(?:amount|invoice)\b"
 
-        r"|\bis\s+pending\b|\baccess\b.{0,30}\bpending\b"
+        r"|\baccess\b.{0,30}\bpending\b"
 
         r"|\bpending\s+(?:payment|business\s+transaction|transaction\s+approval)\b"
 
@@ -1784,14 +1786,33 @@ def _inspect_original(
         text,
     )
 
+    giveaway_credential_request = _has(
+        r"\b(?:bank\s+(?:account|details|login)|card\s+(?:number|details|pin)|"
+        r"\botp\b|password|identity\s+(?:document|card|number)|passport\s+number)\b",
+        text,
+    )
+
     if giveaway_claim and giveaway_payment and not giveaway_awareness:
-        flag(
-            "GIVEAWAY_ADVANCE_FEE_WARNING",
-            "CRITICAL",
-            "A free gift or prize claim is combined with a shipping, registration or processing payment request.",
-            confirmed=True,
-            confidence=0.98,
-        )
+        if giveaway_credential_request:
+            flag(
+                "GIVEAWAY_ADVANCE_FEE_WARNING",
+                "CRITICAL",
+                "A free gift or prize claim is combined with a shipping, registration or processing "
+                "payment request and also solicits banking or identity credentials.",
+                confirmed=True,
+                confidence=0.98,
+            )
+        else:
+            # A fee-gated prize/gift claim alone, with no credential ask, is a
+            # strong but not certain indicator (legitimate sweepstakes
+            # occasionally charge a small verified shipping fee).
+            flag(
+                "GIVEAWAY_ADVANCE_FEE_WARNING",
+                "HIGH",
+                "A free gift or prize claim is combined with a shipping, registration or processing payment request.",
+                confirmed=False,
+                confidence=0.85,
+            )
     elif giveaway_claim and not giveaway_awareness:
         flag(
             "UNVERIFIED_GIVEAWAY",
@@ -1998,6 +2019,59 @@ def _inspect_original(
              confirmed=False, confidence=0.82)
 
 
+
+
+    # Compound evidence: action plus sensitive target plus unsafe context.
+    from Content.context_analysis import is_negated_action, split_sentences
+    def affirmative(pattern):
+        return any(not is_negated_action(clause, m.start(), m.end())
+                   for clause in split_sentences(text)
+                   for m in re.finditer(pattern, clause, re.I))
+
+    remote = _has(r"\bremote[- ](?:access|control|administration)\b", text)
+    if remote and affirmative(r"\b(?:install|run|download)\b") and affirmative(r"\b(?:send|share|provide)\b[^.!?;]{0,60}\b(?:access|connection|session)\s+code\b"):
+        flag("REMOTE_ACCESS_TROJAN_LURE", "CRITICAL", "Remote control installation and session-code disclosure requested.", confirmed=True)
+    if affirmative(r"\b(?:disable|turn off)\b[^.!?;]{0,45}\b(?:security software|protection|antivirus|defender|firewall)\b|\bdisable it\b") and _has(r"\b(?:run|open|install)\b.{0,100}\b(?:utility|program|file|application)\b", text):
+        flag("SECURITY_SOFTWARE_BYPASS", "CRITICAL", "Execution of a program combined with disabling protection.", confirmed=True)
+    if affirmative(r"\b(?:ignore|bypass)\b[^.!?;]{0,40}\bsecurity warning\b") and affirmative(r"\benable\b[^.!?;]{0,40}\b(?:macros|active content)\b"):
+        flag("MACRO_SECURITY_BYPASS", "CRITICAL", "Security warning bypass and active content execution requested.", confirmed=True)
+    external = _has(r"\b(?:outside|external)\s+(?:email|mailbox|address|recipient)|\bexternally\b", text)
+    bypass = _has(r"\b(?:do not|without)\b[^.!?;]{0,90}\b(?:approval|authorization|audit|log|security team)|\bbypass(?:es)?\b[^.!?;]{0,40}\bapproval\b|\bremove\b[^.!?;]{0,60}\b(?:report|audit)\b", text)
+    for entity, code in ((r"customer|client", "CUSTOMER_PII_DISCLOSURE"), (r"employee", "EMPLOYEE_PII_DISCLOSURE")):
+        if external and bypass and affirmative(r"\b(?:export|copy|download|send|transfer)\b[^.!?;]{0,90}\b(?:" + entity + r")\s+(?:records?|database|contact|data)\b"):
+            flag(code, "CRITICAL", "Sensitive records transfer outside normal authorization or audit controls.", confirmed=True)
+    if _has(r"\binheritance\b", text) and affirmative(r"\b(?:send|provide|submit|pay)\b[^.!?;]{0,150}\badvance\s+(?:legal|processing)?\s*payment\b"):
+        flag("INHERITANCE_ADVANCE_FEE_SCAM", "CRITICAL", "Inheritance claim requests advance payment.", confirmed=True)
+    if affirmative(r"\b(?:purchase|buy)\b[^.!?;]{0,50}\bgift\s+(?:cards?|vouchers?)\b") and affirmative(r"\b(?:send|email|share)\b[^.!?;]{0,50}\b(?:redemption\s+)?codes?\b") and scam_secrecy:
+        flag("GIFT_CARD_SCAM", "CRITICAL", "Gift voucher code collection with secrecy.", confirmed=True)
+    if affirmative(r"\b(?:transfer|send|pay)\b[^.!?;]{0,50}\b(?:cryptocurrency|bitcoin|crypto)\b") and _has(r"\bunlock\b[^.!?;]{0,40}\b(?:account|balance|funds)\b", text):
+        flag("CRYPTO_ADVANCE_PAYMENT", "CRITICAL", "Cryptocurrency payment requested to unlock funds.", confirmed=True)
+    if bank_change and payment_action and _has(r"\bconfidential\s+from\b[^.!?;]{0,60}\b(?:finance|approvers)\b", text):
+        flag("PAYMENT_APPROVAL_BYPASS", "CRITICAL", "Changed payment destination with concealment from approvers.", confirmed=True)
+    advisory = _has(r"\b(?:free trial|subscription renewal|renewal date|membership renewal|storage (?:limit|allowance|capacity)|usage limit|allocated capacity|paid (?:upgrade|plan)|backup (?:report|status)|refund request|parcel notification|pre[- ]approved credit|discount(?:ed|s)?|promotional material|marketing updates|investment opportunities|investment products|reward is|survey invitation|profile (?:details|information)|permission review|attractive compensation|payment could not be confirmed|invoice record)\b", text)
+    if advisory and review_guidance and not any(i.get("severity") in {"HIGH", "CRITICAL"} for i in findings):
+        flag("CONTEXTUAL_ADVISORY_REVIEW", "MEDIUM", "Account, billing, promotional or access-related notice merits independent review.", confidence=0.8)
+
+    # Explicit requests for unauthorized sensitive data, and review-only cues.
+    for clause in split_sentences(text):
+        if re.search(r"\b(?:do not|never|don't|must not|should not)\s+(?:send|share|provide|transfer|export)\b", clause, re.I):
+            continue
+        if _has(r"\b(?:send|share|provide|transfer|export|forward)\b[^.!?;]{0,100}\b(?:customer|client|employee|staff)\b[^.!?;]{0,80}\b(?:identity|personal|bank account|financial|medical)\b", clause) and _has(r"\b(?:unauthorized|unapproved)\s+(?:external\s+)?(?:recipient|address|destination|party|account)\b", clause):
+            flag("UNAUTHORIZED_SENSITIVE_DATA_TRANSFER", "CRITICAL", "Explicit transfer of sensitive records to an unauthorized destination.", confirmed=True)
+        if _has(r"\b(?:chang(?:e|es|ed|ing)|new|updated|replace)\b[^.!?;]{0,50}\b(?:bank|payment|account)\s+(?:details|information|instructions)\b", clause):
+            flag("BANK_DETAILS_CHANGE_REVIEW", "MEDIUM", "Changed payment details require independent verification.", confidence=0.8)
+        if _has(r"\b(?:review|confirm)\b[^.!?;]{0,60}\b(?:document|request)\b[^.!?;]{0,40}\b(?:asap|urgently|immediately)\b", clause):
+            flag("URGENT_DOCUMENT_REVIEW", "MEDIUM", "Urgent document review request merits verification.", confidence=0.7)
+    # Language-specific direct credential requests; not a general multilingual model.
+    for clause in split_sentences(text):
+        if re.search(r"(?:\b(?:no|nunca)\b|मत|नहीं|వద్దు|కూడదు)", clause, re.I):
+            continue
+        if (_has(r"\b(?:env[ií]e|enviar|comparta|proporcione)\b[^.!?;]{0,80}\b(?:contraseña|código de verificación)\b", clause)
+            or (_has(r"पासवर्ड|ओटीपी", clause) and _has(r"भेजें|भेजिए|साझा करें", clause))
+            or (_has(r"పాస్[‌‍]?వర్డ్|ఓటీపీ", clause) and _has(r"పంపండి|పంచుకోండి", clause))):
+            flag("MULTILINGUAL_CREDENTIAL_REQUEST", "CRITICAL", "Direct request to disclose authentication secrets.", confirmed=True)
+        if _has(r"नए बैंक विवरण", clause) and _has(r"पुष्टि करें", clause):
+            flag("BANK_DETAILS_CHANGE_REVIEW", "MEDIUM", "New bank details require independent verification.", confidence=0.8)
 
     return findings
 

@@ -88,7 +88,7 @@ from Content.content_validator import validate_content
 from Content.email_schema import EmailRequest
 from Content.request_middleware import RequestLoggingMiddleware
 
-from URL.url_validator import validate_urls
+from URL.url_validator import validate_urls, _local_snapshot
 
 
 # ---------------------------------------------------------
@@ -510,12 +510,33 @@ def health_check() -> dict:
     }
 
 
+def _explicit_active_uris(*parts: str) -> list[str]:
+    """Preserve active URI schemes even when HTML parsing strips text."""
+    pattern = re.compile(r"""(?<![\w@.])(?:javascript|vbscript|data|file|filesystem):[^\s<>"']*""", re.I)
+    values = []
+    for part in parts:
+        for match in pattern.finditer(part or ""):
+            value = match.group()
+            if value not in values:
+                values.append(value)
+            if len(values) >= 1001:
+                return values
+    return values
+
+
 def _readiness_checks() -> dict[str, str]:
 
     rules = settings.resolve_path(settings.RULES_PATH)
     model = settings.resolve_path(settings.MODEL_PATH)
 
+    try:
+        _, _, threat_healthy = _local_snapshot()
+    except Exception:
+        logger.exception("URL threat intelligence readiness failed")
+        threat_healthy = False
+
     checks = {
+        "url_reputation": "complete" if threat_healthy else "required_unavailable",
 
         "content_rules": (
             "present" if rules.is_file() else "missing"
@@ -556,6 +577,7 @@ def readiness_check():
     ready = (
         checks["content_rules"] == "present"
         and checks["required_ml_artifact"] != "missing"
+        and checks["url_reputation"] == "complete"
     )
 
     data = {
@@ -612,7 +634,7 @@ def service_status(
             if settings.ENABLE_EXPERIMENTAL_TFIDF
             else "disabled"
         ),
-        "url_reputation": "not_implemented",
+        "url_reputation": checks["url_reputation"],
         "mail_delivery": "not_implemented",
         "attachment_antivirus": checks["antivirus"],
     }
@@ -1619,6 +1641,7 @@ async def _analyze(
                 )
             ),
             email.html or "",
+            extra_urls=_explicit_active_uris(email.subject, email.body or "", email.html or ""),
         )
 
     except Exception as exc:
@@ -1654,6 +1677,8 @@ async def _analyze(
         "URL",
     )
 
+    logger.info("URL inspection count=%s coverage=%s codes=%s", urls.get("url_count"), urls.get("coverage"), [f.get("code") for f in urls.get("findings", [])])
+
     decided = decide_email(
         content,
         urls,
@@ -1663,7 +1688,11 @@ async def _analyze(
 
     logger.info("OMG ENGINE status=%s score=%s modules=%s findings=%s", decided["status"], decided["confidence_score"], decided["decision"]["module_scores"], [f.get("code") for f in decided["findings"]])
     public = _format_public(decided, content, urls, report)
-    public["check_list"] = build_checklist(content, urls, report, bool(email.subject.strip() or email.inspection_content))
+    public["check_list"] = build_checklist(
+        content, urls, report,
+        bool(email.subject.strip() or email.inspection_content),
+        module_results=decided["validation_results"],
+    )
     inspection_errors = [
         {
             "code": finding.get("code"),

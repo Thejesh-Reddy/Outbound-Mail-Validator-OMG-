@@ -13,7 +13,7 @@ from typing import Any
 
 from .content_risk_rules import detect_lure_patterns
 from starlette.datastructures import UploadFile
-from .attachments import load_policy, validate_attachments
+from .attachments import load_policy, validate_attachments, EXTENSIONS
 from .attachment_ml import MLDetector
 from .content_validator import inspect_content, load_content_policy
 from .text_content_ml import TextContentML
@@ -36,7 +36,7 @@ ML = MLDetector(
 
 # Matches the portal UI screenshot. Change *both* this list and the UI hint
 # if a business policy requires additional types.
-PORTAL_EXTENSIONS = {'.pdf', '.txt', '.csv', '.json', '.jpg', '.jpeg', '.png', '.gif', '.docx', '.xlsx', '.pptx', '.zip'}
+PORTAL_EXTENSIONS = EXTENSIONS
 CONTENT_POLICY = load_content_policy()
 CONTENT_ML = TextContentML.from_env()
 if os.getenv('OMG_ENV', 'development').lower() == 'production':
@@ -79,7 +79,7 @@ def normalize_result(report: dict[str, Any]) -> dict[str, Any]:
             'popup': {'show': True, 'type': 'RESTRICTED', 'title': 'Email Restricted',
                 'actions': ['DISCARD_MAIL'], 'message': 'Email sending is blocked. Correct or remove the restricted attachment and validate again.',
                 'reasons': block_reasons}})
-    if advisory_reasons:
+    if advisory_reasons or report['status'] == 'WARNING':
         return with_decision_metadata({**common, 'status': 'WARNING',
             'popup': {'show': True, 'type': 'WARNING', 'title': 'Email Warning',
                 'message': 'Minor attachment concern. You may edit the email or close this warning and proceed.',

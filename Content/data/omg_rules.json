@@ -1,5 +1,5 @@
 {
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Runtime-editable heuristic rules for outgoing email inspection. These rules are indicators, not a complete malware or reputation scanner.",
   "rules": [
     {
@@ -20,9 +20,17 @@
       "patterns": [
         "\\bverify your password\\b",
         "\\bconfirm your login credentials\\b",
-        "\\baccount will be suspended\\b",
-        "\\breset your password immediately\\b",
         "\\bvalidate your credentials\\b"
+      ],
+      "severity": "MEDIUM",
+      "confidence": 0.6
+    },
+    {
+      "code": "LINK_DETAIL_HARVESTING_LURE",
+      "category": "PHISHING",
+      "patterns": [
+        "\\bclick\\b.{0,40}\\b(?:link|url)\\b.{0,160}\\b(?:share|provide|give|enter|submit|send)\\b.{0,120}\\b(?:bank\\s*(?:details?|password|account)|card\\s*(?:details?|number)|login\\s*(?:details?|credentials?)|personal\\s*details?|your\\s*details?)\\b",
+        "\\b(?:share|provide|give|enter|submit|send)\\b.{0,120}\\b(?:your|personal|all your)\\s*details?\\b.{0,160}\\b(?:bank\\s*(?:details?|password|account)|card\\s*(?:details?|number)|password)\\b"
       ],
       "severity": "HIGH",
       "confidence": 0.6
@@ -62,7 +70,7 @@
         "\\bpay immediately\\b.{0,100}\\b(?:account suspension|account closure)\\b",
         "\\btransfer (?:the )?payment\\b.{0,100}\\bto avoid account suspension\\b"
       ],
-      "severity": "HIGH",
+      "severity": "MEDIUM",
       "confidence": 0.6
     },
     {
@@ -103,7 +111,7 @@
         "(?=.*\\b(?:payment|invoice|transfer|remittance)\\b)(?=.*\\b(?:updated|changed|new)\\b.{0,50}\\b(?:bank|account|payment)\\b.{0,40}\\b(?:details|information|instructions)\\b)(?=.*\\b(?:today|immediately|urgently|asap|separately)\\b)",
         "(?=.*\\b(?:invoice|payment|pay|transfer|remittance)\\b)(?=.*\\b(?:bank|account)\\b.{0,35}\\b(?:has changed|was changed|updated|new|replaced)\\b|\\b(?:new|updated|changed)\\b.{0,35}\\b(?:bank|account)\\b)(?=.*\\b(?:use|process|send|transfer|pay)\\b)"
       ],
-      "severity": "HIGH",
+      "severity": "MEDIUM",
       "confidence": 0.6
     },
     {
